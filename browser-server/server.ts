@@ -47,7 +47,7 @@ const TOKEN = process.env.BROWSER_SERVER_TOKEN;
 // name (neko/chromium), not the old colon-tag form (neko:chromium) — the
 // latter is denied ("error from registry: denied") since that repo/tag no
 // longer resolves under m1k1o/neko directly.
-const PLAYWRIGHT_VNC_IMAGE = process.env.BROWSER_PLAYWRIGHT_VNC_IMAGE ?? "ghcr.io/spaceworker/playwright-vnc:latest";
+const PLAYWRIGHT_VNC_IMAGE = process.env.BROWSER_PLAYWRIGHT_VNC_IMAGE ?? "ghcr.io/softdeployautomation-sketch/spaceworker/playwright-vnc:latest";
 const HOST_PUBLIC_IP = process.env.BROWSER_HOST_PUBLIC_IP ?? "";
 // Clone egress ingress (TASK_118 B8-3). The work PC's relay binds loopback on
 // its OWN machine, so our hosted clone browser could never reach it — the old
