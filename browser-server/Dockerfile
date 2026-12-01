@@ -1,7 +1,11 @@
 FROM mcr.microsoft.com/playwright:v1.52.0-jammy
 
 # Install X11, x11vnc, xvfb for VNC; noVNC downloaded from GitHub
-RUN apt-get update && apt-get install -y --no-install-recommends \
+# x11vnc lives in the `universe` repo on Ubuntu Jammy — enable it, and retry
+# apt-get update on transient mirror failures (GitHub Actions runners hit this).
+RUN sed -i 's/^#\s*\(deb.*universe\)/\1/' /etc/apt/sources.list && \
+  for i in 1 2 3; do apt-get update && break || sleep 5; done && \
+  apt-get install -y --no-install-recommends \
     x11vnc \
     xvfb \
     curl \
