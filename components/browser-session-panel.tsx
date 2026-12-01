@@ -62,12 +62,15 @@ function statusTone(status: string): string {
 
 export default function BrowserSessionPanel({
   entitled,
+  directServerLocation,
   exitNodes,
   initialProfiles,
   initialSessions,
 }: {
   /** Server-computed `browser` entitlement (TASK_184 A6.3) — replaces `tier`. */
   entitled: boolean;
+  /** Geolocation-resolved label for the direct-connection VPS IP (e.g. "USA · Virginia"). Falls back to "Direct connection". */
+  directServerLocation: string;
   exitNodes: ExitNode[];
   initialProfiles: Profile[];
   initialSessions: Session[];
@@ -558,7 +561,7 @@ export default function BrowserSessionPanel({
                       onChange={(e) => setSelectedNodeId(e.target.value)}
                       className="rounded-lg border border-zinc-300 bg-white px-3 py-2 text-sm font-normal outline-none focus:border-zinc-500 dark:border-zinc-700 dark:bg-zinc-950"
                     >
-                      <option value="">Direct (server IP) — no location filtering</option>
+                      <option value="">Direct ({directServerLocation || "server IP"}) — no location filtering</option>
                       {exitNodes.map((n) => (
                         <option key={n.id} value={n.id}>
                           {n.flag} {n.city}, {n.country}
@@ -652,7 +655,7 @@ export default function BrowserSessionPanel({
                               {s.proxyMode === "free"
                                 ? s.exitNodeId
                                   ? `SpaceWorker · ${s.exitNodeId.toUpperCase()}`
-                                  : "Direct connection"
+                                  : directServerLocation || "Direct connection"
                                 : "BYO proxy"}
                             </span>
                           )}

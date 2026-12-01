@@ -4,6 +4,7 @@ import { prisma } from "@/lib/prisma";
 import { redirect } from "next/navigation";
 import { listExitNodes } from "@/lib/exit-nodes";
 import { connectUrlFor } from "@/lib/browser-session-serialize";
+import { getDirectServerLocation } from "@/lib/direct-server-location";
 import BrowserSessionPanel from "@/components/browser-session-panel";
 import BrowserProfilesPanel from "@/app/dashboard/browser-profiles/browser-profiles-panel";
 import { ModuleToolLockCard } from "@/components/module-tool-lock";
@@ -59,7 +60,6 @@ export default async function BrowserPage({
         exitIpPath: true,
         byoProxyUsername: true,
         containerId: true,
-        nekoPassword: true,
         startedAt: true,
         createdAt: true,
       },
@@ -73,6 +73,8 @@ export default async function BrowserPage({
   // a wrapper subscriber gets the same lock a free account gets (Phase C).
   const { keys } = await listEffectiveEntitlements(session.userId);
   const entitled = keys.includes("browser");
+
+  const directServerLocation = await getDirectServerLocation();
 
   return (
     <div>
@@ -115,6 +117,7 @@ export default async function BrowserPage({
       ) : (
         <BrowserSessionPanel
           entitled={entitled}
+          directServerLocation={directServerLocation}
           exitNodes={listExitNodes().map((n) => ({
             id: n.id,
             city: n.city,
@@ -142,7 +145,7 @@ export default async function BrowserPage({
             byoUser: s.byoProxyUsername,
             startedAt: s.startedAt?.toISOString() ?? null,
             createdAt: s.createdAt.toISOString(),
-            connectUrl: s.status === "running" ? connectUrlFor(s.id, s.nekoPassword) : null,
+            connectUrl: s.status === "running" ? connectUrlFor(s.id) : null,
           }))}
         />
       )}

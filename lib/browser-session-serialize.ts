@@ -5,19 +5,15 @@ const APP_BASE_URL = process.env.APP_BASE_URL ?? "http://localhost:3400";
 /**
  * The public connect URL the dashboard panel iframes. Deploy-side (nginx/VPS)
  * reverse-proxies `${APP_BASE_URL}/browser/<sessionId>/` — WebSocket upgrade
- * included — to the session's Neko container port (see browser-server/README.md).
+ * included — to the session's noVNC container port (see browser-server/README.md).
  *
- * Neko's own login screen would otherwise appear on every connect since each
- * session gets a fresh random NEKO_PASSWORD — Neko supports `?usr=&pwd=` auto-
- * login query params, so the password is embedded here (server-side only) rather
- * than shipped to the client as its own field. `embed=1` hides Neko's UI chrome
- * since this is iframed, not used as a standalone app.
+ * noVNC's HTML client is served at `vnc.html` inside the container. It connects
+ * via WebSocket to the co-located websockify (same port), so no extra query
+ * params are needed — the relative WebSocket URL inside `vnc.html` reaches it
+ * automatically.
  */
-export function connectUrlFor(sessionId: string, nekoPassword: string | null): string {
-  const base = `${APP_BASE_URL}/browser/${sessionId}/`;
-  if (!nekoPassword) return base;
-  const params = new URLSearchParams({ usr: "Session", pwd: nekoPassword, embed: "1" });
-  return `${base}?${params.toString()}`;
+export function connectUrlFor(sessionId: string, _nekoPassword?: string | null): string {
+  return `${APP_BASE_URL}/browser/${sessionId}/vnc.html`;
 }
 
 export interface SessionViewInput {

@@ -3,6 +3,7 @@ import { prisma } from "@/lib/prisma";
 import { getSession } from "@/lib/session";
 import { specForSession } from "@/lib/browser-session-proxy";
 import { probeDirectIp, probeIpThroughProxy } from "@/lib/browser-proxy";
+import { getDirectServerLocation } from "@/lib/direct-server-location";
 
 // GET /api/browser-sessions/[id]/ip — a live, real "what's my IP" check performed
 // THROUGH the session's own routing surface (same proxy/exit node the session's
@@ -52,7 +53,7 @@ export async function GET(
     return NextResponse.json({ ok: false, error: result.error }, { status: 502 });
   }
   const location = isDirect
-    ? "Direct connection (server IP)"
+    ? await getDirectServerLocation()
     : row.proxyMode === "free" && row.exitNodeId
       ? row.exitNodeId.toUpperCase()
       : "BYO proxy";

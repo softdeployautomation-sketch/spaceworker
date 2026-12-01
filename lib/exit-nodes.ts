@@ -21,24 +21,6 @@ export interface ExitNode {
 
 const METADATA: Array<Omit<ExitNode, "host" | "port"> & { envKey: string }> = [
   {
-    id: "us",
-    city: "New York",
-    country: "United States",
-    countryCode: "US",
-    flag: "🇺🇸",
-    scheme: "socks5",
-    envKey: "EXIT_NODE_US",
-  },
-  {
-    id: "ca",
-    city: "Toronto",
-    country: "Canada",
-    countryCode: "CA",
-    flag: "🇨🇦",
-    scheme: "socks5",
-    envKey: "EXIT_NODE_CA",
-  },
-  {
     id: "uk",
     city: "London",
     country: "United Kingdom",

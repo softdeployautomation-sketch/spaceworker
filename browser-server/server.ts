@@ -14,7 +14,7 @@
  * (including the WebSocket upgrade) to that port. The app records the port this
  * server returns and the dashboard panel iframes the connect URL.
  *
- * SPIKE SURFACE: the exact Neko image/env/volume invocation in buildNekoArgs()
+ * SPIKE SURFACE: the exact playwright-vnc image/env/volume invocation in buildPlaywrightVncArgs()
  * is what must be validated against a real container on the VPS before relying
  * on it (see the spike checklist at the bottom of this file). The process-
  * management layer around it (registry, kill, stop, restart) is ordinary
@@ -29,11 +29,8 @@ import { chmod, mkdir, readdir, rm, stat, writeFile } from "fs/promises";
 import httpProxy from "http-proxy";
 import { startRelayIngress } from "./relay-ingress";
 import {
-  buildChromiumSupervisorConf,
   cdpDockerArgs,
-  containerProfileDir,
   pinnedDockerArgs,
-  type ChromiumSessionOptions,
 } from "./chromium-session-config";
 import {
   ensurePinnedBrowser,
@@ -50,21 +47,8 @@ const TOKEN = process.env.BROWSER_SERVER_TOKEN;
 // name (neko/chromium), not the old colon-tag form (neko:chromium) — the
 // latter is denied ("error from registry: denied") since that repo/tag no
 // longer resolves under m1k1o/neko directly.
-const NEKO_IMAGE = process.env.BROWSER_NEKO_IMAGE ?? "ghcr.io/m1k1o/neko/chromium:latest";
+const PLAYWRIGHT_VNC_IMAGE = process.env.BROWSER_PLAYWRIGHT_VNC_IMAGE ?? "ghcr.io/spaceworker/playwright-vnc:latest";
 const HOST_PUBLIC_IP = process.env.BROWSER_HOST_PUBLIC_IP ?? "";
-// TURN relay for WebRTC media — confirmed live 2026-09-08: STUN alone (the
-// only thing previously configured) lets two peers exchange candidates but
-// can't get media through when either side is behind a NAT that STUN can't
-// traverse (common on corporate/some mobile networks) — the exact "stuck on
-// Neko's connecting spinner, or the session silently drops to Neko's own
-// login screen on reconnect" symptom reported live. A TURN relay is the
-// standard fix: it gives both sides a guaranteed-reachable relay path when
-// direct/STUN-assisted connection fails. Optional — if unset, sessions still
-// work over STUN-only exactly as before (no regression for the common case).
-const TURN_HOST = process.env.BROWSER_TURN_HOST ?? "";
-const TURN_PORT = process.env.BROWSER_TURN_PORT ?? "3478";
-const TURN_USERNAME = process.env.BROWSER_TURN_USERNAME ?? "";
-const TURN_PASSWORD = process.env.BROWSER_TURN_PASSWORD ?? "";
 // Clone egress ingress (TASK_118 B8-3). The work PC's relay binds loopback on
 // its OWN machine, so our hosted clone browser could never reach it — the old
 // "replayed over the Mesh tunnel" note described something never implemented.
@@ -100,16 +84,8 @@ const RELAY_INGRESS_PUBLIC_HOST = process.env.RELAY_INGRESS_PUBLIC_HOST ?? "207.
 // docker network (a custom bridge, a different subnet) doesn't need a code
 // change, only a .env one.
 const DOCKER_BRIDGE_GATEWAY = process.env.DOCKER_BRIDGE_GATEWAY ?? "172.17.0.1";
-
 function buildIceServersJson(): string {
   const servers: Array<Record<string, unknown>> = [{ urls: ["stun:stun.l.google.com:19302"] }];
-  if (TURN_HOST && TURN_USERNAME && TURN_PASSWORD) {
-    servers.push({
-      urls: [`turn:${TURN_HOST}:${TURN_PORT}`],
-      username: TURN_USERNAME,
-      credential: TURN_PASSWORD,
-    });
-  }
   return JSON.stringify(servers);
 }
 const BASE_PORT = Number(process.env.BROWSER_SESSION_BASE_PORT ?? 32000);
@@ -120,8 +96,6 @@ const BASE_PORT = Number(process.env.BROWSER_SESSION_BASE_PORT ?? 32000);
 // containers can't both publish 52000-52100. 20 ports/session comfortably
 // covers Neko's real usage and fits MAX_CONCURRENT_SESSIONS (3) inside the
 // documented default block with headroom.
-const EPR_BASE = Number(process.env.BROWSER_NEKO_EPR_BASE ?? 52000);
-const EPR_WIDTH = Number(process.env.BROWSER_NEKO_EPR_WIDTH ?? 20);
 
 interface Session {
   sessionId: string;
@@ -181,16 +155,14 @@ interface Session {
   pid: number | null;
   containerName: string | null;
   port: number | null;
-  eprRange: string | null; // "start-end" UDP range for this session's WebRTC media
   status: string; // "starting" | "running" | "stopped"
   startedAt: number;
   // Neko's own login gate (separate from our app's auth) — generated once
   // per container and passed through so the frontend can auto-login via
   // Neko's documented ?usr=&pwd= URL params instead of showing customers a
   // login screen for a password they were never given (a real gap: this was
-  // previously generated fresh inside buildNekoArgs() and discarded
+  // previously generated fresh inside buildPlaywrightVncArgs() and discarded
   // immediately after building the docker args, never reaching the client).
-  nekoPassword: string | null;
 }
 
 const registry = new Map<string, Session>();
@@ -206,14 +178,8 @@ function allocatePort(): number {
   return BASE_PORT + portCursor++;
 }
 
-// Same cursor as allocatePort() — one session's TCP web port and its UDP
 // media range are allocated together, so they stay in lockstep and never
 // drift out of sync across restarts.
-function allocateEprRange(): string {
-  const start = EPR_BASE + (portCursor - 1) * EPR_WIDTH;
-  const end = start + EPR_WIDTH - 1;
-  return `${start}-${end}`;
-}
 
 // TASK_119A A4 — where the swfwd forwarder binary lives on the host. Built by
 // scripts/engine-dist.mjs (`swfwd-linux-amd64`, a static linux/amd64 binary)
@@ -225,7 +191,6 @@ const SWFWD_BIN =
   process.env.SWFWD_BIN ??
   resolve(process.env.CLONE_ENGINE_DIST_DIR ?? "engine-dist", "swfwd-linux-amd64");
 // Host-loopback port range for CDP publishes. Must not overlap BASE_PORT
-// (Neko's web port) or EPR_BASE (WebRTC's UDP media range) — each of those is
 // bound on the host for every session, and a collision would fail the container
 // start with a docker port-allocation error.
 const CDP_BASE_PORT = Number(process.env.BROWSER_CDP_BASE_PORT ?? 33000);
@@ -262,102 +227,18 @@ function containerName(sessionId: string): string {
 // Default: a sibling of BROWSER_PROFILE_BASE_DIR (/var/spaceworker/profiles ->
 // /var/spaceworker/sessions-tmp), i.e. outside the app root. The cwd-relative
 // fallback preserves local dev behaviour when neither env var is set.
-const SESSION_TMP_DIR = resolve(
-  process.env.BROWSER_SESSIONS_TMP_DIR ??
-    (process.env.BROWSER_PROFILE_BASE_DIR
-      ? resolve(dirname(process.env.BROWSER_PROFILE_BASE_DIR), "sessions-tmp")
-      : "browser-sessions-tmp"),
-);
-
-function chromiumConfDir(sessionId: string): string {
-  return `${SESSION_TMP_DIR}/${sessionId}`;
-}
-
-// The generated conf itself now lives in ./chromium-session-config.ts as a pure
-// function with a golden test — so both the flags the existing private-browser
-// path has been running since 2026-09-08 AND the CDP/clone additions (non-default
-// user-data-dir, DevTools, swfwd, no --bwsi) are asserted rather than trusted.
-// The stale-Singleton-lock one-liner described here is generated there, per
-// session, from the profile dir that session actually uses.
-
-/**
- * Writes this session's chromium.conf to a scratch dir and returns its host
- * path, or null for a direct (no exit node) session — in which case nothing
- * is mounted and the image's own built-in conf is used unchanged, keeping
- * direct sessions byte-for-byte the same as before this fix.
- */
-/** The conf options one session launches with (see Session's own fields). */
-function chromiumOptions(session: Session): ChromiumSessionOptions {
-  return {
-    proxyServerValue: session.proxyServerValue,
-    cdp: session.cdp,
-    cloneMode: session.cloneMode,
-    // TASK_135 §3/§5 — only ever set for a session that resolved a pin and had
-    // state staged, so every other session's conf stays byte-identical.
-    pinnedBrowserPath: session.pinnedBrowserPath,
-    restoreLastSession: session.restoreLastSession,
-    // TASK_135 §4 — the identity parity flags. These fields existed on
-    // ChromiumSessionOptions from the start but nothing ever populated them, so
-    // the flags were unreachable: the conf could emit them and no session ever
-    // did. Carried through here so the feature is actually connected.
-    userAgent: session.userAgent,
-    lang: session.lang,
-  };
-}
-
-async function prepareChromiumConf(session: Session): Promise<string | null> {
-  // A conf is written when the session needs ANY flag the image's own baked-in
-  // conf cannot express. That is no longer just the proxy case: a clone session
-  // must drop --bwsi and name its password store, and a CDP session must switch
-  // user-data-dir and start the forwarder. A direct, non-clone session keeps the
-  // image's built-in conf untouched — byte-for-byte as before this change.
-  if (!session.proxyServerValue && !session.cdp && !session.cloneMode) return null;
-  const dir = chromiumConfDir(session.sessionId);
-  await mkdir(dir, { recursive: true });
-  const confPath = `${dir}/chromium.conf`;
-  await writeFile(confPath, buildChromiumSupervisorConf(chromiumOptions(session)), "utf8");
-  return confPath;
-}
-
-async function cleanupChromiumConf(sessionId: string): Promise<void> {
-  await rm(chromiumConfDir(sessionId), { recursive: true, force: true }).catch(() => {});
-}
-
-/** Docker/Neko launch — THE spike surface. Built as an arg array, never shell-joined. */
-function buildNekoArgs(session: Session, chromiumConfPath: string | null): string[] {
-  const password = randomBytes(9).toString("base64url");
-  session.nekoPassword = password; // stored so the frontend can auto-login — see Session.nekoPassword
-  const profileMount = `${session.profileDir}:${containerProfileDir(chromiumOptions(session))}`;
+function buildPlaywrightVncArgs(session: Session): string[] {
+  const profileMount = `${session.profileDir}:/home/user/chrome-profile`;
   const args: string[] = [
     "run",
     "-d",
     "--rm",
     "--name", session.containerName!,
-    "-p", `${session.port}:8080`,
-    // WebRTC's actual media stream (not the signaling websocket, which rides
-    // the TCP port above) needs this UDP range PUBLISHED to the host, or
-    // Neko's ICE candidates have no path in from the internet at all — the
-    // symptom is Neko's own "connecting" splash spinning forever with no
-    // error, since the signaling connection succeeds fine and only the media
-    // stream silently never arrives. Confirmed missing here (2026-09-05):
-    // NEKO_EPR was previously set without a matching `-p` publish.
-    "-p", `${session.eprRange}:${session.eprRange}/udp`,
+    "-p", `${session.port}:6080`,
     "-v", profileMount,
-    "-e", `NEKO_PASSWORD=${password}`,
-    "-e", `NEKO_PASSWORD_ADMIN=${password}`,
-    "-e", `NEKO_PROXY=default`,
-    "-e", `NEKO_SCREEN=1280x720@30`,
-    "-e", `NEKO_EPR=${session.eprRange}`,
-    "-e", `NEKO_WEBRTC_ICESERVERS_FRONTEND=${buildIceServersJson()}`,
-    "-e", `NEKO_WEBRTC_ICESERVERS_BACKEND=${buildIceServersJson()}`,
+    "-e", "CHROME_PROFILE_DIR=/home/user/chrome-profile",
+    "-e", "CHROME_FLAGS=--no-sandbox --disable-dev-shm-usage --disable-blink-features=AutomationControlled",
   ];
-  if (chromiumConfPath) {
-    args.push("-v", `${chromiumConfPath}:/etc/neko/supervisord/chromium.conf:ro`);
-  }
-  // TASK_119A A4 — the CDP endpoint, when this session needs one: the forwarder
-  // binary (read-only) plus its HOST-LOOPBACK port publish. Throws on an
-  // unallocated port or an unconfigured binary path, so a `live` clone can never
-  // start without the endpoint its cookie injection depends on.
   args.push(
     ...cdpDockerArgs({
       cdp: session.cdp,
@@ -365,9 +246,6 @@ function buildNekoArgs(session: Session, chromiumConfPath: string | null): strin
       swfwdPath: SWFWD_BIN,
     }),
   );
-  // TASK_135 §3 — the pinned build, read-only. Fail closed on an inconsistent
-  // session rather than starting a clone on the image's own Chromium while the
-  // conf says otherwise: that mismatch would half-load a profile.
   if (session.pinnedBrowserPath) {
     if (!session.pinnedRoot || !session.pinnedContainerRoot) {
       throw new Error("pinned_browser_mount_unconfigured");
@@ -379,14 +257,7 @@ function buildNekoArgs(session: Session, chromiumConfPath: string | null): strin
       }),
     );
   }
-  if (HOST_PUBLIC_IP) {
-    // Without this, Neko advertises the container's internal Docker IP as its
-    // ICE candidate — unreachable from any real client, same silent-forever-
-    // spinner symptom as the missing `-p` above. Confirmed unset on the VPS
-    // (2026-09-05) — see browser-server/README.md for the required .env fix.
-    args.push("-e", `NEKO_NAT1TO1=${HOST_PUBLIC_IP}`);
-  }
-  args.push(NEKO_IMAGE);
+  args.push(PLAYWRIGHT_VNC_IMAGE);
   return args;
 }
 
@@ -542,7 +413,6 @@ async function startInternal(session: Session): Promise<string> {
   session.pid = process.pid; // registry owner; real work lives in the docker container
   session.containerName = containerName(session.sessionId);
   session.port = allocatePort();
-  session.eprRange = allocateEprRange();
   if (session.cdp) {
     // Fail FAST, before any container exists: a live clone whose forwarder is
     // not on disk would otherwise come up as a browser nothing can reach, and
@@ -568,8 +438,6 @@ async function startInternal(session: Session): Promise<string> {
   session.status = "starting";
   registry.set(session.sessionId, session);
 
-  const chromiumConfPath = await prepareChromiumConf(session);
-
   // A proxied session's whole path (Chromium -> exit-node SOCKS proxy -> real
   // WireGuard tunnel to a free-tier VPN server) has a real, confirmed-live
   // failure mode that plain "direct connection" sessions never hit: the
@@ -587,20 +455,20 @@ async function startInternal(session: Session): Promise<string> {
   let lastErr: unknown;
   for (let attempt = 1; attempt <= MAX_LAUNCH_ATTEMPTS; attempt++) {
     try {
-      const id = await docker(...buildNekoArgs(session, chromiumConfPath));
+      const id = await docker(...buildPlaywrightVncArgs(session));
       if (!id) {
         throw new Error("docker did not return a container id");
       }
       if (!(await waitRunning(session.containerName))) {
         throw new Error("container never reached running state");
       }
-      // Container process is up, but Neko's own web server inside it may still
-      // be booting (Chromium startup) — wait for the actual stream port to
-      // answer before telling the frontend it's safe to connect. 20s budget:
+      // Container process is up, but noVNC's web server inside it may still
+      // be booting — wait for the actual stream port to answer before telling
+      // the frontend it's safe to connect. 20s budget:
       // generous enough for a slow Chromium cold-start, short enough that a
       // genuinely broken container still fails within a reasonable UI wait.
       if (!(await waitPortReady(session.port, 20_000))) {
-        throw new Error("Neko's stream server never became reachable on its mapped port");
+        throw new Error("noVNC stream server never became reachable on its mapped port");
       }
       session.proxyReachable = await probeContainerProxy(session.containerName!, session.proxyServerValue);
       session.status = "running";
@@ -616,7 +484,6 @@ async function startInternal(session: Session): Promise<string> {
   session.status = "stopped";
   session.containerName = null;
   registry.set(session.sessionId, session);
-  await cleanupChromiumConf(session.sessionId);
   throw lastErr instanceof Error ? lastErr : new Error(String(lastErr));
 }
 
@@ -634,13 +501,11 @@ async function stopInternal(sessionId: string, force: boolean): Promise<void> {
   if (!entry) {
     // unknown locally — clean anything we may have half-launched
     await docker("rm", "-f", containerName(sessionId)).catch(() => {});
-    await cleanupChromiumConf(sessionId);
     return;
   }
   if (entry.containerName) {
     await docker("rm", "-f", entry.containerName).catch(() => {});
   }
-  await cleanupChromiumConf(sessionId);
   // Heal the profile on every stop too, not just on the next start — a
   // service restart (systemctl restart spaceworker-browser) kills every live
   // container out from under this process without ever calling stopInternal,
@@ -688,7 +553,6 @@ function publicSession(s: Session) {
     port: s.port,
     status: s.status,
     startedAt: s.startedAt,
-    nekoPassword: s.nekoPassword,
     // Host-loopback only, and only ever set for a session that asked for CDP —
     // reported for observability (an admin can see which port to probe), never
     // as something a caller may treat as reachable from outside the host.
@@ -974,22 +838,17 @@ const server = createServer(async (req, res) => {
           pid: null,
           containerName: null,
           port: null,
-          eprRange: null,
           status: "starting",
           startedAt: Date.now(),
-          nekoPassword: null,
         };
         const container = await startInternal(session);
         const finalSession = registry.get(sessionId);
         json(res, 200, {
           ok: true,
-          containerName: finalSession?.containerName ?? null,
           port: finalSession?.port ?? null,
           containerId: container,
-          nekoPassword: finalSession?.nekoPassword ?? null,
           // TASK_119A A4 — the host-loopback port the clone's CDP endpoint is
           // published on, for lib/clone-hosted-launch.ts to inject through.
-          // null for every session that did not ask for CDP.
           cdpPort: finalSession?.cdpHostPort ?? null,
           // TASK_239 — null = direct session; false = the container could not
           // reach the configured proxy (the app persists it as an error).
@@ -1085,7 +944,7 @@ process.on("SIGTERM", () => void shutdown("SIGTERM"));
 process.on("SIGINT", () => void shutdown("SIGINT"));
 /**
  * SPIKE CHECKLIST (before relying on the Neko path — run on the VPS):
- *  1. `docker run -d --rm -p 32001:8080 -e NEKO_PASSWORD=x -e NEKO_PROXY=default \
+ *  1. `docker run -d --rm -p 32001:6080 -v <profile>:/home/user/chrome `
  *        -v /opt/spaceworker/browser-profiles/x:/home/neko/.config/chromium \
  *        ghcr.io/m1k1o/neko:chromium`
  *  2. Confirm the web client is reachable at http://127.0.0.1:32001/ and that
@@ -1097,6 +956,6 @@ process.on("SIGINT", () => void shutdown("SIGINT"));
  *     users' sessions never mount the same directory or share a proxy credential.
  *  5. Confirm the WebSocket client path survives reverse-proxying at
  *     `${APP_BASE_URL}/browser/<sessionId>/` (nginx sessionId -> port mapping).
- * If any of these fail, swap buildNekoArgs() for the Kasm/CDP fallback — only
+ * If any of these fail, swap buildPlaywrightVncArgs() for the Kasm/CDP fallback — only
  * this file needs to change; the rest of the feature is agnostic to it.
  */
