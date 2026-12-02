@@ -14,13 +14,9 @@ RUN sed -i 's/^#\s*\(deb.*universe\)/\1/' /etc/apt/sources.list && \
     websockify \
     && rm -rf /var/lib/apt/lists/*
 
-# noVNC client (serves vnc.html at port 6080) — downloaded with retries
-RUN for i in 1 2 3; do \
-    curl -fsSL https://github.com/novnc/noVNC/archive/refs/tags/v1.5.0.tar.gz | tar xz -C /opt --strip-components=1 && \
-    mv /opt/noVNC-1.5.0 /opt/noVNC && \
-    ln -s /opt/noVNC/vnc.html /opt/noVNC/index.html && \
-    break; \
-  done || echo "WARNING: noVNC download failed; container will start without web client"
+# noVNC client (serves vnc.html at port 6080) — copied from build context
+# (downloaded on the VPS before docker build; see deploy step)
+COPY noVNC /opt/noVNC
 RUN mkdir -p /home/user && chown -R user:user /home/user
 
 # Stealth Chromium flags — hides automation fingerprints banks/site flaggers detect

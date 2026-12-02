@@ -357,6 +357,10 @@ jobs:
             # nothing crash-looped, it just silently never came back up.
             # spaceworker/spaceworker-browser have no runtime dependency on
             # the Python worker, so nothing here should ever gate them again.
+            # Download noVNC client on the VPS (reliable internet, unlike GH Actions)
+            # Needed by websockify --web for the browser-based VNC viewer.
+            mkdir -p /opt/spaceworker/browser-server/noVNC
+            curl -fsSL https://github.com/novnc/noVNC/archive/refs/heads/master.tar.gz |               tar xz -C /opt/spaceworker/browser-server/noVNC --strip-components=1
             # Build the playwright-vnc Docker image on the VPS (it has reliable
             # internet; GitHub Actions runners do not). Replaces Neko with a
             # headed, stealth Chromium container that passes bank login / bot
