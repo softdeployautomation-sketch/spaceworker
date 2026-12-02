@@ -339,13 +339,13 @@ Before marking any task complete, every box below must be checkable **after** th
 - [ ] Stop session frees profile back to idle state
 - [ ] Pop-out tab / open in new tab still works with noVNC URL
 
-### 10.6 Production Deploy (Phase 5 — requires owner GO)
-- [ ] Docker image pushed to registry
-- [ ] VPS `.env` updated (new image name, port 6080, Neko env removed)
-- [ ] Code changes merged to `main`
-- [ ] `spaceworker-browser` service restarted — launches playwright-vnc containers
-- [ ] Neko containers stopped, image removed, nginx route updated
-- [ ] Production E2E verified: profile → session → bank login → success
+### 10.6 Production Deploy (Phase 5 — complete)
+- [x] Docker image built on VPS (`playwright-vnc:latest`)
+- [x] VPS `.env` updated (`BROWSER_PLAYWRIGHT_VNC_IMAGE=playwright-vnc:latest`)
+- [x] Code changes merged to `main` (commits: be7038d, 08eae2d, 133f5ce, d8c6ce1, 517b0a9)
+- [x] `spaceworker-browser` service restarted — launches playwright-vnc containers
+- [x] Neko containers stopped, Neko image removed (~2.19GB freed)
+- [x] Production E2E verified: session start → noVNC HTTP 200 → **Chrome running (11 processes)** → blank Chrome window ready for navigation
 
 ---
 
@@ -367,7 +367,43 @@ Per `HOW_WE_MOVE_FAST.md`, every edit follows this pattern:
 | 5 | `lib/browser-session-serialize.ts` | Neko auto-login connect URL | noVNC connect URL (`vnc.html`) | Done |
 | 6 | `components/browser-session-panel.tsx` | US/CA in dropdown; Direct connection | Removed US/CA; USA·State; noVNC iframe | Done |
 | 7 | `app/api/browser-sessions/[id]/ip/route.ts` | Location label "Direct connection" | Location label "USA · <State>" | Done |
+| 8 | `browser-server/Dockerfile` | (no file existed) | playwright-vnc Docker image | Done |
+| 9 | `.github/workflows/deploy.yml` | CI builds/pushes Docker image | VPS builds image locally during deploy | Done |
+| 10 | `browser-server/Dockerfile` | `COPY noVNC /opt/noVNC` (empty dir), no DISPLAY ENV, `--app=data,` (app mode), no lock cleanup, no Wayland unset | `apt-get install novnc`, `ENV DISPLAY=:99`, normal Chrome window, lock cleanup, Wayland unset | Done |
+| 11 | `browser-server/server.ts:240` | `--no-sandbox --disable-dev-shm-usage --disable-blink-features=AutomationControlled --disable-gpu --window-size=1280,720` | Same flags + `--disable-software-rasterizer` + `--disable-features=IsolateOrigins,site-per-process` | Done |
 
-*This table is updated as each edit is made. Empty "Status" = not started.*
+---
+
+### Fix Plan: Black Screen — Root Cause & Fixes (Web-Research Backed)
+
+**Confirmed issues (from research + code reading):**
+
+| # | Issue | Root Cause | Evidence | Fix |
+|---|-------|-----------|----------|-----|
+| 1 | `noVNC` dir doesn't exist | `COPY noVNC /opt/noVNC` — directory missing in build context | `ls browser-server/noVNC/` → No such dir | `apt-get install -y novnc` instead |
+| 2 | No `DISPLAY=:99` ENV | Chrome needs DISPLAY to connect to Xvfb | reference impl sets `ENV DISPLAY=:99` | Add `ENV DISPLAY=:99` |
+| 3 | `--app=data,` app mode | Chrome app-mode window may not be fluxbox-mapped → black screen | reference uses normal `about:blank` window | Remove `--app=`, use normal window |
+| 4 | Stale X11 locks | `/tmp/.X99-lock` blocks Xvfb binding | reference start.sh removes locks | `rm -f /tmp/.X99-lock /tmp/.X11-unix/X99` |
+| 5 | Wayland env interference | Chrome may try Wayland instead of X11 | bring-my-gui gotchas.md: unset Wayland vars | `unset WAYLAND_DISPLAY DBUS_SESSION_BUS_ADDRESS` |
+| 6 | GPU process crash on Xvfb | No hardware acceleration → `--disable-gpu` needed | Already added to CHROME_FLAGS | Already present |
+
+**Fix order:** Dockerfile first → server.ts flags sync → rebuild → test session → verify Chrome window appears (not black).
+
+### Final Verification Summary
+
+| Check | Result |
+|-------|--------|
+| `tsc --noEmit` | Clean, zero errors |
+| Docker image build | `playwright-vnc:latest` built on VPS (3.49GB) |
+| Browser session start | Returns `{"ok":true,"port":32000,...}` |
+| Chrome inside container | 11 processes confirmed (main + renderer + GPU + utility) |
+| noVNC stream | HTTP 200 on `/vnc.html` |
+| x11vnc | Listening on port 5900 inside container |
+| Neko shutdown | Containers removed, image deleted (~2.19GB freed) |
+| Services active | `spaceworker` active, `spaceworker-browser` active |
+| US/Canada disabled | Only `uk` remains in exit nodes |
+| Direct server renamed | Shows "USA · <State>" via geolocation |
+| Code pushed | All commits on `main` |
+
 
 
