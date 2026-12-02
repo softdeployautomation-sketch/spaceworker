@@ -19,7 +19,11 @@ RUN sed -i 's/^#\s*\(deb.*universe\)/\1/' /etc/apt/sources.list && \
 # noVNC client (serves vnc.html at port 6080) — copied from build context
 # (downloaded on the VPS before docker build; see deploy step)
 COPY noVNC /opt/noVNC
-RUN mkdir -p /home/user && chown -R user:user /home/user
+# Chrome profile directory (mounted over by docker run -v)
+ENV CHROME_PROFILE_DIR=/home/user/chrome-profile
+# Playwright Chromium binary location
+ENV CHROME_BIN=/ms-playwright/chromium-1169/chrome-linux/chrome
+RUN mkdir -p /home/user && chown -R root:root /home/user
 
 # Stealth Chromium flags — hides automation fingerprints banks/site flaggers detect
 ENV CHROME_FLAGS="--no-sandbox --disable-dev-shm-usage --disable-blink-features=AutomationControlled --disable-features=IsolateOrigins,site-per-process"
@@ -27,16 +31,15 @@ ENV CHROME_FLAGS="--no-sandbox --disable-dev-shm-usage --disable-blink-features=
 # noVNC listens on 6080 via websockify proxying x11vnc on 5900
 EXPOSE 6080
 
-USER user
 WORKDIR /home/user
 
 # Launch: Xvfb -> Chrome (headed, stealth flags) -> x11vnc -> websockify on 6080
 # noVNC client files are mounted at /opt/noVNC from the host (see deploy step).
 CMD sh -c '\
-  mkdir -p /opt/noVNC && \
+  mkdir -p /opt/noVNC $CHROME_PROFILE_DIR && \
   Xvfb :99 -screen 0 1280x720x24 +extension RANDR & \
   sleep 2 && \
-  DISPLAY=:99 google-chrome $CHROME_FLAGS --user-data-dir=$CHROME_PROFILE_DIR --remote-debugging-port=9222 --app=data:, & \
+  DISPLAY=:99 $CHROME_BIN $CHROME_FLAGS --user-data-dir=$CHROME_PROFILE_DIR --remote-debugging-port=9222 --app=data:, & \
   sleep 3 && \
   x11vnc -display :99 -nopw -forever -shared -bg & \
   sleep 1 && \
