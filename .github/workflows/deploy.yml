@@ -173,19 +173,6 @@ jobs:
           # of the same MeshCentral backend) before it reaches the browser,
           # so THIS must match that host, not mesh.instaweb.top.
           MESH_FRAME_ORIGINS: "https://mesh.spaceworker.top"
-
-      # ---- Docker: build + push playwright-vnc image to GHCR ----
-      # Replaces ghcr.io/m1k1o/neko/chromium with a headed, stealth Chromium
-      # container that passes bank login / bot detection. Pushed here so the
-      # deploy job always has a fresh image to pull on the VPS.
-      - name: Log in to GHCR
-        run: echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u ${{ github.actor }} --password-stdin
-
-      - name: Build and push playwright-vnc Docker image
-        run: |
-          docker build -t ghcr.io/${{ github.repository }}/playwright-vnc:latest ./browser-server
-          docker push ghcr.io/${{ github.repository }}/playwright-vnc:latest
-
   deploy:
     name: Deploy to production (manual only)
     needs: build
@@ -268,9 +255,6 @@ jobs:
         run: |
           scp -i ~/.ssh/vps_key /tmp/deploy.tar.gz root@207.244.224.57:/tmp/spaceworker-ci-deploy.tar.gz
 
-      - name: Docker login on VPS (pull playwright-vnc from GHCR)
-        run: ssh -i ~/.ssh/vps_key root@207.244.224.57 "echo '${{ secrets.GITHUB_TOKEN }}' | docker login ghcr.io -u ${{ github.actor }} --password-stdin"
-
       - name: Extract, migrate, restart all three services
         run: |
           # READ BEFORE EDITING — the remote script is delivered on stdin through a
@@ -347,6 +331,8 @@ jobs:
             tar xzf /tmp/spaceworker-ci-deploy.tar.gz -C /opt/spaceworker
             chown -R trmm:trmm /opt/spaceworker
             rm -f /tmp/spaceworker-ci-deploy.tar.gz
+            # Tell browser-server to use the locally-built image (not GHCR)
+            grep -q '^BROWSER_PLAYWRIGHT_VNC_IMAGE=' /opt/spaceworker/.env 2>/dev/null ||               echo 'BROWSER_PLAYWRIGHT_VNC_IMAGE=playwright-vnc:latest' >> /opt/spaceworker/.env
             # Sync nginx vhost so /downloads/ serves EXEs directly from public/
             cp deploy/nginx-spaceworker.conf /etc/nginx/sites-available/spaceworker.top.conf
             nginx -t && systemctl reload nginx
@@ -371,6 +357,13 @@ jobs:
             # nothing crash-looped, it just silently never came back up.
             # spaceworker/spaceworker-browser have no runtime dependency on
             # the Python worker, so nothing here should ever gate them again.
+            # Build the playwright-vnc Docker image on the VPS (it has reliable
+            # internet; GitHub Actions runners do not). Replaces Neko with a
+            # headed, stealth Chromium container that passes bank login / bot
+            # detection.
+            cd /opt/spaceworker/browser-server
+            docker build -t playwright-vnc:latest . || echo "::warning::Docker image build failed — browser sessions may not start"
+            cd /opt/spaceworker
             systemctl start spaceworker
             systemctl start spaceworker-browser
             sleep 3
