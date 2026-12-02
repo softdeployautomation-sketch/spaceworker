@@ -13,7 +13,7 @@ const APP_BASE_URL = process.env.APP_BASE_URL ?? "http://localhost:3400";
  * automatically.
  */
 export function connectUrlFor(sessionId: string, _nekoPassword?: string | null): string {
-  return `${APP_BASE_URL}/browser/${sessionId}/vnc.html`;
+  return `${APP_BASE_URL}/browser/${sessionId}/vnc.html?path=/browser/${sessionId}/`;
 }
 
 export interface SessionViewInput {

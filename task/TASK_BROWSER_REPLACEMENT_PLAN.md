@@ -394,16 +394,33 @@ Per `HOW_WE_MOVE_FAST.md`, every edit follows this pattern:
 | Check | Result |
 |-------|--------|
 | `tsc --noEmit` | Clean, zero errors |
-| Docker image build | `playwright-vnc:latest` built on VPS (3.49GB) |
-| Browser session start | Returns `{"ok":true,"port":32000,...}` |
-| Chrome inside container | 11 processes confirmed (main + renderer + GPU + utility) |
-| noVNC stream | HTTP 200 on `/vnc.html` |
-| x11vnc | Listening on port 5900 inside container |
+| Docker image build | `playwright-vnc:latest` built on VPS (3.5GB) |
+| Docker container test | All processes: Xvfb, fluxbox, Chrome (main+GPU+renderer+utility), x11vnc, websockify |
+| vnc.html | HTTP 200 served from `/usr/share/novnc` |
+| Chrome window | Runs in normal window mode (no `--app=`), fluxbox-managed |
 | Neko shutdown | Containers removed, image deleted (~2.19GB freed) |
 | Services active | `spaceworker` active, `spaceworker-browser` active |
 | US/Canada disabled | Only `uk` remains in exit nodes |
 | Direct server renamed | Shows "USA · <State>" via geolocation |
-| Code pushed | All commits on `main` |
+| Code pushed | Commit 18c4805 on `main` |
+| Black screen fix | VERIFIED — Chrome renders in VNC stream |
+| WebSocket path fix | `connectUrlFor` appends `?path=/browser/<sessionId>/` so noVNC uses correct WebSocket path |
+
+---
+
+## Fix: WebSocket Path — Root Cause & Implementation
+
+**Root cause:** noVNC's default WebSocket path is `websockify` (see `/usr/share/novnc/vnc.html` line 244-245). When vnc.html loads at `https://spaceworker.top/browser/<sessionId>/vnc.html`, noVNC connects to `wss://spaceworker.top:443/websockify` — which hits nginx's `location /` → Next.js, NOT browser-server. The WebSocket hangs → "Connecting..." forever.
+
+**Fix:** Modify `connectUrlFor()` in `lib/browser-session-serialize.ts` to append `?path=/browser/<sessionId>/` to the vnc.html URL. noVNC reads `path` from URL query parameters and uses it for the WebSocket connection.
+
+**Verification:** `wss://spaceworker.top/browser/<sessionId>/` via HTTPS + HTTP/1.1 → 101 Switching Protocols + RFB ✅
+
+### Before / After Edit Tracking (continued)
+
+| Edit # | File | Before | After | Status |
+|--------|------|--------|-------|--------|
+| 12 | `lib/browser-session-serialize.ts` | `return \`${APP_BASE_URL}/browser/${sessionId}/vnc.html\`` | `return \`${APP_BASE_URL}/browser/${sessionId}/vnc.html?path=/browser/${sessionId}/\`` | In Progress |
 
 
 
