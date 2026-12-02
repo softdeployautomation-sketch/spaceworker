@@ -1,5 +1,7 @@
 FROM mcr.microsoft.com/playwright:v1.52.0-jammy
 
+ENV DEBIAN_FRONTEND=noninteractive
+
 # Install X11, x11vnc, xvfb, websockify for VNC streaming
 # x11vnc and websockify live in the `universe` repo on Ubuntu Jammy — enable it,
 # and retry apt-get update on transient mirror failures.
