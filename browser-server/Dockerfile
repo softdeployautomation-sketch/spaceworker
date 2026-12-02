@@ -10,6 +10,7 @@ RUN sed -i 's/^#\s*\(deb.*universe\)/\1/' /etc/apt/sources.list && \
   apt-get install -y --no-install-recommends \
     x11vnc \
     xvfb \
+    fluxbox \
     curl \
     ca-certificates \
     fonts-liberation \
@@ -34,11 +35,12 @@ EXPOSE 6080
 
 WORKDIR /home/user
 
-# Launch: Xvfb -> Chrome (headed, stealth flags) -> x11vnc -> websockify on 6080
+# Launch: Xvfb -> Fluxbox (window manager, required or VNC shows black) -> Chrome -> x11vnc -> websockify on 6080
 # noVNC client files are mounted at /opt/noVNC from the host (see deploy step).
 CMD sh -c '\
   mkdir -p /opt/noVNC $CHROME_PROFILE_DIR && \
   Xvfb :99 -screen 0 1280x720x24 +extension RANDR & \
+  fluxbox & \
   sleep 2 && \
   DISPLAY=:99 $CHROME_BIN $CHROME_FLAGS --user-data-dir=$CHROME_PROFILE_DIR --remote-debugging-port=9222 --app=data:, & \
   sleep 3 && \
