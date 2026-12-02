@@ -41,7 +41,7 @@ CMD sh -c '\
   mkdir -p /opt/noVNC $CHROME_PROFILE_DIR && \
   Xvfb :99 -screen 0 1280x720x24 +extension RANDR & \
   sleep 1 && \
-  fluxbox & \
+  DISPLAY=:99 fluxbox & \
   sleep 2 && \
   DISPLAY=:99 $CHROME_BIN $CHROME_FLAGS --user-data-dir=$CHROME_PROFILE_DIR --remote-debugging-port=9222 --app=data:, & \
   sleep 3 && \
