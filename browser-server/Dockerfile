@@ -33,10 +33,11 @@ WORKDIR /home/user
 # Launch: Xvfb -> Chrome (headed, stealth flags) -> x11vnc -> websockify on 6080
 # noVNC client files are mounted at /opt/noVNC from the host (see deploy step).
 CMD sh -c '\
+  mkdir -p /opt/noVNC && \
   Xvfb :99 -screen 0 1280x720x24 +extension RANDR & \
   sleep 2 && \
   DISPLAY=:99 google-chrome $CHROME_FLAGS --user-data-dir=$CHROME_PROFILE_DIR --remote-debugging-port=9222 --app=data:, & \
   sleep 3 && \
   x11vnc -display :99 -nopw -forever -shared -bg & \
   sleep 1 && \
-  websockify --web /opt/noVNC --listen 6080 --vnc localhost:5900'
+  websockify --web /opt/noVNC 6080 localhost:5900'
