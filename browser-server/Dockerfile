@@ -26,7 +26,8 @@ ENV CHROME_BIN=/ms-playwright/chromium-1169/chrome-linux/chrome
 RUN mkdir -p /home/user && chown -R root:root /home/user
 
 # Stealth Chromium flags — hides automation fingerprints banks/site flaggers detect
-ENV CHROME_FLAGS="--no-sandbox --disable-dev-shm-usage --disable-blink-features=AutomationControlled --disable-features=IsolateOrigins,site-per-process"
+# --disable-gpu is REQUIRED on Xvfb (no hardware acceleration) or Chrome GPU process crashes -> black screen
+ENV CHROME_FLAGS="--no-sandbox --disable-dev-shm-usage --disable-blink-features=AutomationControlled --disable-gpu --disable-features=IsolateOrigins,site-per-process --window-size=1280,720"
 
 # noVNC listens on 6080 via websockify proxying x11vnc on 5900
 EXPOSE 6080

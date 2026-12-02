@@ -237,7 +237,7 @@ function buildPlaywrightVncArgs(session: Session): string[] {
     "-p", `${session.port}:6080`,
     "-v", profileMount,
     "-e", "CHROME_PROFILE_DIR=/home/user/chrome-profile",
-    "-e", "CHROME_FLAGS=--no-sandbox --disable-dev-shm-usage --disable-blink-features=AutomationControlled",
+    "-e", "CHROME_FLAGS=--no-sandbox --disable-dev-shm-usage --disable-blink-features=AutomationControlled --disable-gpu --window-size=1280,720",
   ];
   args.push(
     ...cdpDockerArgs({
