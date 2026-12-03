@@ -318,10 +318,25 @@ def duckduckgo_search_http(query: str, max_results: int) -> list[SearchResult]:
     this raises DDGBlockedError, rather than shipping the lightweight path as the
     sole mechanism. See the handoff report for the full test data.
     """
+    DDG_HEADERS = {
+        "User-Agent": BROWSER_USER_AGENT,
+        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8,application/signed-exchange;v=b3;q=0.7",
+        "Accept-Language": "en-US,en;q=0.9",
+        "Accept-Encoding": "gzip, deflate",
+        "DNT": "1",
+        "Connection": "keep-alive",
+        "Upgrade-Insecure-Requests": "1",
+        "Sec-Fetch-Dest": "document",
+        "Sec-Fetch-Mode": "navigate",
+        "Sec-Fetch-Site": "none",
+        "Sec-Fetch-User": "?1",
+        "Cache-Control": "max-age=0",
+    }
+
     resp = requests.get(
         _DDG_URL,
         params={"q": query},
-        headers={"User-Agent": BROWSER_USER_AGENT},
+        headers=DDG_HEADERS,
         timeout=20,
     )
     # 403/429 from DDG's plain-HTTP endpoint is a block/rate-limit response, not a
@@ -1136,7 +1151,7 @@ def extract_lead_page(result: SearchResult, on_step: Optional[SyncStepCallable] 
     try:
         resp = requests.get(
             result.url,
-            headers={"User-Agent": BROWSER_USER_AGENT},
+            headers=DDG_HEADERS,
             timeout=REQUEST_TIMEOUT_SECONDS,
         )
         resp.raise_for_status()
