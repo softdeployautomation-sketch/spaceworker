@@ -15,9 +15,16 @@ const APP_BASE_URL = process.env.APP_BASE_URL ?? "http://localhost:3400";
  * rejected with a 404 → the UI showed "Failed to connect" (2026-12-03).
  * `autoconnect` skips the client's own Connect button; `reconnect` survives a
  * transient drop without a manual reload.
+ *
+ * `resize=scale` is required: noVNC 1.0.0 defaults `resize` to `off`
+ * (app/ui.js:164), so the 1280x720 framebuffer is drawn at native size and
+ * cropped inside the smaller panel/pop-out iframe (owner report 2026-12-03,
+ * "too zoomed"). `scale` sets `scaleViewport = true` and CSS-scales the whole
+ * desktop to fit. `remote` (SetDesktopSize/RandR) is avoided — Xvfb/x11vnc
+ * resizing is less reliable than client-side scaling.
  */
 export function connectUrlFor(sessionId: string, _nekoPassword?: string | null): string {
-  return `${APP_BASE_URL}/browser/${sessionId}/vnc.html?path=browser/${sessionId}/websockify&autoconnect=true&reconnect=true`;
+  return `${APP_BASE_URL}/browser/${sessionId}/vnc.html?path=browser/${sessionId}/websockify&autoconnect=true&reconnect=true&resize=scale`;
 }
 
 export interface SessionViewInput {

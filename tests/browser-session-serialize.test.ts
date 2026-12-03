@@ -40,5 +40,8 @@ test("connectUrlFor targets websockify under the single-slash browser prefix", (
   assert.equal(url.searchParams.get("path"), `browser/${id}/websockify`);
   assert.equal(url.searchParams.get("autoconnect"), "true");
   assert.equal(url.searchParams.get("reconnect"), "true");
+  // noVNC 1.0.0 defaults resize=off, which crops the 1280x720 desktop in the
+  // panel/pop-out iframe ("too zoomed", 2026-12-03). scale fits it client-side.
+  assert.equal(url.searchParams.get("resize"), "scale");
   assert.ok(!url.href.includes("//browser/"), "connect URL must never contain //browser/");
 });
