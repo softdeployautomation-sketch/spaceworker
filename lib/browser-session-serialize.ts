@@ -7,13 +7,17 @@ const APP_BASE_URL = process.env.APP_BASE_URL ?? "http://localhost:3400";
  * reverse-proxies `${APP_BASE_URL}/browser/<sessionId>/` — WebSocket upgrade
  * included — to the session's noVNC container port (see browser-server/README.md).
  *
- * noVNC's HTML client is served at `vnc.html` inside the container. It connects
- * via WebSocket to the co-located websockify (same port), so no extra query
- * params are needed — the relative WebSocket URL inside `vnc.html` reaches it
- * automatically.
+ * noVNC's HTML client is served at `vnc.html` inside the container. The deployed
+ * client is noVNC 1.0.0 (Ubuntu Jammy apt), whose `app/ui.js` builds the socket
+ * URL as `ws(s)://host:port/` + `path` — so `path` MUST NOT begin with a slash
+ * and MUST name the websockify endpoint. The old `path=/browser/<id>/` therefore
+ * became `//browser/<id>/`, which browser-server's `/browser/` prefix matcher
+ * rejected with a 404 → the UI showed "Failed to connect" (2026-12-03).
+ * `autoconnect` skips the client's own Connect button; `reconnect` survives a
+ * transient drop without a manual reload.
  */
 export function connectUrlFor(sessionId: string, _nekoPassword?: string | null): string {
-  return `${APP_BASE_URL}/browser/${sessionId}/vnc.html?path=/browser/${sessionId}/`;
+  return `${APP_BASE_URL}/browser/${sessionId}/vnc.html?path=browser/${sessionId}/websockify&autoconnect=true&reconnect=true`;
 }
 
 export interface SessionViewInput {

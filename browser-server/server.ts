@@ -597,6 +597,17 @@ function stripBrowserPrefix(url: string): string {
   return url.replace(BROWSER_PATH_RE, "/") || "/";
 }
 
+// A client can build `//browser/<id>/...` when its WebSocket `path` setting
+// begins with a slash — noVNC 1.0.0 does exactly this (`url += '/' + path`).
+// nginx forwards the double slash unchanged (confirmed live 2026-12-03), and an
+// unnormalized URI misses BROWSER_PATH_RE entirely → 404 → "Failed to connect".
+// Collapse repeated slashes in the PATH portion only; leave the query untouched.
+function normalizeRequestUrl(url: string): string {
+  const [path, query] = url.split("?");
+  const collapsed = path.replace(/\/{2,}/g, "/");
+  return query === undefined ? collapsed : `${collapsed}?${query}`;
+}
+
 // Clone egress ingress (TASK_118 B8-3) — see the RELAY_INGRESS_* comment above.
 // Null when unconfigured, so this subsystem keeps working without it.
 const egressIngress = RELAY_INGRESS_TOKEN
@@ -611,6 +622,7 @@ const egressIngress = RELAY_INGRESS_TOKEN
   : null;
 
 const server = createServer(async (req, res) => {
+  req.url = normalizeRequestUrl(req.url ?? "/");
   const url = (req.url ?? "/").split("?")[0];
 
   if (url.startsWith("/browser/")) {
@@ -904,6 +916,7 @@ const server = createServer(async (req, res) => {
 // Neko's real-time video/input stream is a WebSocket — proxy the upgrade the
 // same way as the plain-HTTP path above, keyed by the same sessionId lookup.
 server.on("upgrade", (req, socket, head) => {
+  req.url = normalizeRequestUrl(req.url ?? "/");
   const url = (req.url ?? "/").split("?")[0];
   const port = sessionPortForProxyPath(url);
   if (port === null) {
