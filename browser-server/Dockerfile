@@ -51,5 +51,5 @@ CMD sh -c '\
   sleep 3 && \
   x11vnc -display :99 -nopw -forever -shared -bg & \
   sleep 1 && \
-  websockify --web /usr/share/novnc 6080 localhost:5900 & \\
+  websockify --web /usr/share/novnc 6080 localhost:5900 & \
   wait'
