@@ -5,6 +5,7 @@ import { SESSION_SAFE_SELECT } from "@/lib/browser-session-safe-select";
 import { serializeSession } from "@/lib/browser-session-serialize";
 import { buildExitIpAudit } from "@/lib/browser-session-exit-ip";
 import { browserRuntime, browserRuntimeAvailable } from "@/lib/browser-runtime";
+import { profileLockHeld } from "@/lib/profile-lock";
 import { getExitNode } from "@/lib/exit-nodes";
 import { getAdminSettings } from "@/lib/admin-settings";
 import { canUseExitNodes } from "@/lib/premium";
@@ -129,6 +130,38 @@ export async function POST(req: Request) {
     return NextResponse.json({ error: "Profile not found" }, { status: 404 });
   }
 
+  // A solver job can leave BrowserProfile.status=in_use if its process was
+  // killed before finally{} ran. Before rejecting the launch, clear that stale
+  // flag only when neither the DB nor the browser runtime has a live session
+  // for this profile. The browser-server's own profile lock remains the
+  // final safety check.
+  if (profile.status === "in_use") {
+    const activeDb = await prisma.browserSession.count({
+      where: { profileId: profile.id, status: { in: ["starting", "running"] } },
+    });
+    const recentlyAcquired =
+      profile.lastUsedAt !== null && Date.now() - profile.lastUsedAt.getTime() < 20_000;
+    if (activeDb === 0 && !recentlyAcquired) {
+      const runtime = await browserRuntime.list();
+      if (runtime.ok) {
+        const data = runtime.data as { sessions?: Array<{ status?: string; profileDir?: string }> } | undefined;
+        const sessions = Array.isArray(data?.sessions) ? data.sessions : [];
+        const live = sessions.some(
+          (s) =>
+            (s.status === "running" || s.status === "starting") &&
+            String(s.profileDir ?? "") === profile.dirPath,
+        );
+        if (!live && !(await profileLockHeld(profile.dirPath))) {
+          await prisma.browserProfile.update({
+            where: { id: profile.id },
+            data: { status: "idle", lastUsedAt: new Date() },
+          });
+          profile.status = "idle";
+        }
+      }
+    }
+  }
+
   // Task 46 — admin pause + admin-adjustable concurrency cap, across ALL users
   // (the subsystem must service this many Chrome/streaming processes). Existing
   // active sessions are never touched — pausing/lowering the cap only blocks NEW
@@ -177,7 +210,7 @@ export async function POST(req: Request) {
     created = await prisma.$transaction(async (tx) => {
       const acquired = await tx.browserProfile.updateMany({
         where: { id: profile.id, status: "idle" },
-        data: { status: "in_use" },
+        data: { status: "in_use", lastUsedAt: new Date() },
       });
       if (acquired.count === 0) throw new AcquireConflictError();
       return tx.browserSession.create({

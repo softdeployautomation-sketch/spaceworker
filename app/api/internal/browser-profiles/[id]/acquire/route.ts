@@ -17,18 +17,17 @@ export async function POST(
   if (!profile) {
     return NextResponse.json({ error: "Not found" }, { status: 404 });
   }
-  if (profile.status === "in_use") {
+  const acquired = await prisma.browserProfile.updateMany({
+    where: { id: profile.id, status: "idle" },
+    data: { status: "in_use", lastUsedAt: new Date() },
+  });
+  if (acquired.count === 0) {
     return NextResponse.json(
       { error: "Profile is already in use" },
       { status: 409 }
     );
   }
 
-  const updated = await prisma.browserProfile.update({
-    where: { id: profile.id },
-    data: { status: "in_use" },
-  });
-
   // dirPath IS sent here — internal only, the job runner needs it for --user-data-dir.
-  return NextResponse.json({ id: updated.id, dirPath: updated.dirPath, name: updated.name });
+  return NextResponse.json({ id: profile.id, dirPath: profile.dirPath, name: profile.name });
 }

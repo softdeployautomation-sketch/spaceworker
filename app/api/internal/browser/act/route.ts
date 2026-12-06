@@ -4,6 +4,8 @@ import { resolve, sep } from "node:path";
 import { NextResponse } from "next/server";
 
 import { prisma } from "@/lib/prisma";
+import { browserRuntime } from "@/lib/browser-runtime";
+import { profileLockHeld } from "@/lib/profile-lock";
 
 export const dynamic = "force-dynamic";
 export const maxDuration = 300;
@@ -50,6 +52,20 @@ async function resolveProfileDir(raw: string, profileKey: string, userId: string
   return candidate;
 }
 
+async function activeRuntimeDirs(): Promise<{ ok: boolean; dirs: Set<string> }> {
+  const list = await browserRuntime.list();
+  if (!list.ok) return { ok: false, dirs: new Set() };
+  const data = list.data as { sessions?: Array<{ status?: string; profileDir?: string }> } | undefined;
+  const sessions = Array.isArray(data?.sessions) ? data.sessions : [];
+  const dirs = new Set(
+    sessions
+      .filter((s) => s.status === "running" || s.status === "starting")
+      .map((s) => String(s.profileDir ?? ""))
+      .filter(Boolean),
+  );
+  return { ok: true, dirs };
+}
+
 export async function POST(req: Request) {
   const token = process.env.SPACEBREAKER_BROWSER_TOKEN;
   const header = req.headers.get("authorization") ?? "";
@@ -70,6 +86,89 @@ export async function POST(req: Request) {
   const action = typeof body.action === "string" ? body.action : "";
   if (action === "") {
     return NextResponse.json({ error: "missing_action" }, { status: 400 });
+  }
+
+  if (action === "profile_acquire") {
+    const profileId = typeof body.profileId === "string" ? body.profileId.trim() : "";
+    if (profileId === "") {
+      return NextResponse.json({ error: "missing_profile_id" }, { status: 400 });
+    }
+    const profile = await prisma.browserProfile.findUnique({ where: { id: profileId } });
+    if (!profile) return NextResponse.json({ error: "profile_not_found" }, { status: 404 });
+    const acquired = await prisma.browserProfile.updateMany({
+      where: { id: profileId, status: "idle" },
+      data: { status: "in_use", lastUsedAt: new Date() },
+    });
+    if (acquired.count === 0) {
+      return NextResponse.json({ error: "profile_in_use" }, { status: 409 });
+    }
+    return NextResponse.json({
+      ok: true,
+      profileId: profile.id,
+      dirPath: profile.dirPath,
+      name: profile.name,
+    });
+  }
+
+  if (action === "profile_release") {
+    const profileId = typeof body.profileId === "string" ? body.profileId.trim() : "";
+    if (profileId === "") {
+      return NextResponse.json({ error: "missing_profile_id" }, { status: 400 });
+    }
+    const released = await prisma.browserProfile.updateMany({
+      where: { id: profileId, status: "in_use" },
+      data: { status: "idle", lastUsedAt: new Date() },
+    });
+    return NextResponse.json({ ok: true, released: released.count > 0 });
+  }
+
+  if (action === "profile_sweep_stale") {
+    const userId = typeof body.userId === "string" ? body.userId.trim() : "";
+    if (userId === "") {
+      return NextResponse.json({ error: "missing_user_id" }, { status: 400 });
+    }
+    const profiles = await prisma.browserProfile.findMany({
+      where: {
+        userId,
+        status: "in_use",
+        OR: [
+          { lastUsedAt: null },
+          { lastUsedAt: { lt: new Date(Date.now() - 20_000) } },
+        ],
+      },
+      select: { id: true, dirPath: true },
+    });
+    if (profiles.length === 0) return NextResponse.json({ ok: true, released: 0 });
+
+    const activeDb = await prisma.browserSession.findMany({
+      where: {
+        profileId: { in: profiles.map((p) => p.id) },
+        status: { in: ["starting", "running"] },
+      },
+      select: { profileId: true },
+    });
+    const activeProfileIds = new Set(activeDb.map((s) => s.profileId));
+    const runtime = await activeRuntimeDirs();
+    if (!runtime.ok) {
+      return NextResponse.json({ error: "browser_runtime_unavailable" }, { status: 503 });
+    }
+
+    let released = 0;
+    for (const profile of profiles) {
+      if (
+        activeProfileIds.has(profile.id) ||
+        runtime.dirs.has(profile.dirPath) ||
+        (await profileLockHeld(profile.dirPath))
+      ) {
+        continue;
+      }
+      await prisma.browserProfile.update({
+        where: { id: profile.id },
+        data: { status: "idle", lastUsedAt: new Date() },
+      });
+      released += 1;
+    }
+    return NextResponse.json({ ok: true, released });
   }
 
   if (action === "profile_ensure") {

@@ -25,7 +25,7 @@ import { execFile } from "child_process";
 import { promisify } from "util";
 import { randomBytes } from "crypto";
 import { dirname, resolve } from "path";
-import { chmod, mkdir, readdir, rm, stat, writeFile } from "fs/promises";
+import { chmod, mkdir, readFile, readdir, rm, stat, writeFile } from "fs/promises";
 import httpProxy from "http-proxy";
 import { startRelayIngress } from "./relay-ingress";
 import {
@@ -344,6 +344,80 @@ async function cleanupProfileDir(profileDir: string): Promise<void> {
   }
 }
 
+// A real cross-process lock, separate from Chromium's own Singleton* files.
+// Chromium's files are unreliable here because cleanupProfileDir() deliberately
+// removes them before every launch to heal crashed profiles. This lock is a
+// directory (atomic mkdir) inside the profile mount, so solver jobs and
+// interactive sessions that share a profile cannot both start Chrome.
+const PROFILE_LOCK_NAME = ".spaceworker-lock";
+
+class ProfileLockError extends Error {
+  readonly status = 409;
+  constructor(message: string) {
+    super(message);
+    this.name = "ProfileLockError";
+  }
+}
+
+interface ProfileLockOwner {
+  sessionId?: string;
+  pid?: number;
+  startedAt?: number;
+}
+
+async function readProfileLockOwner(profileDir: string): Promise<ProfileLockOwner | null> {
+  try {
+    const raw = await readFile(resolve(profileDir, PROFILE_LOCK_NAME, "owner.json"), "utf8");
+    const parsed = JSON.parse(raw) as ProfileLockOwner;
+    return parsed && typeof parsed === "object" ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+function pidAlive(pid: number): boolean {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return (err as NodeJS.ErrnoException).code === "EPERM";
+  }
+}
+
+async function acquireProfileLock(profileDir: string, sessionId: string): Promise<void> {
+  const lockDir = resolve(profileDir, PROFILE_LOCK_NAME);
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    try {
+      await mkdir(lockDir);
+      await writeFile(
+        resolve(lockDir, "owner.json"),
+        JSON.stringify({ sessionId, pid: process.pid, startedAt: Date.now() }),
+        "utf8",
+      );
+      return;
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== "EEXIST") throw err;
+      const owner = await readProfileLockOwner(profileDir);
+      if (owner && typeof owner.pid === "number" && pidAlive(owner.pid)) {
+        throw new ProfileLockError("profile_in_use");
+      }
+      // No owner, dead process, or a stale lock from a previous browser-server
+      // process — remove it and retry once.
+      await rm(lockDir, { recursive: true, force: true }).catch(() => {});
+    }
+  }
+  throw new ProfileLockError("profile_in_use");
+}
+
+async function releaseProfileLock(profileDir: string, sessionId: string): Promise<void> {
+  const owner = await readProfileLockOwner(profileDir);
+  if (owner && owner.sessionId && owner.sessionId !== sessionId && owner.pid !== process.pid) {
+    return;
+  }
+  await rm(resolve(profileDir, PROFILE_LOCK_NAME), { recursive: true, force: true }).catch(() => {});
+}
+
 /**
  * TASK_135 §3 — the pinned-build request from a caller, validated BEFORE any
  * work happens. Shape errors are 400s: the request is built by our own app, so a
@@ -408,6 +482,20 @@ async function probeContainerProxy(
 }
 
 async function startInternal(session: Session): Promise<string> {
+  const existing = registry.get(session.sessionId);
+  if (existing && existing.status === "running") {
+    return existing.containerName ?? ""; // idempotent, no lock churn
+  }
+  await acquireProfileLock(session.profileDir, session.sessionId);
+  try {
+    return await startInternalLocked(session);
+  } catch (err) {
+    await releaseProfileLock(session.profileDir, session.sessionId);
+    throw err;
+  }
+}
+
+async function startInternalLocked(session: Session): Promise<string> {
   await cleanupProfileDir(session.profileDir);
   const entry = registry.get(session.sessionId);
   if (entry && entry.status === "running") {
@@ -534,6 +622,7 @@ async function stopInternal(sessionId: string, force: boolean): Promise<void> {
   // which is exactly why startInternal ALSO cleans up defensively; this call
   // covers the normal stop path so a clean stop never leaves stale locks.
   await cleanupProfileDir(entry.profileDir);
+  await releaseProfileLock(entry.profileDir, entry.sessionId);
   entry.pid = null;
   entry.containerName = null;
   entry.status = "stopped";
@@ -571,6 +660,7 @@ function publicSession(s: Session) {
   return {
     sessionId: s.sessionId,
     userId: s.userId,
+    profileDir: s.profileDir,
     containerName: s.containerName,
     port: s.port,
     status: s.status,
@@ -928,7 +1018,8 @@ const server = createServer(async (req, res) => {
         return;
       }
     } catch (e) {
-      json(res, 500, { error: e instanceof Error ? e.message : "Unknown error" });
+      const status = e instanceof ProfileLockError ? e.status : 500;
+      json(res, status, { error: e instanceof Error ? e.message : "Unknown error" });
       return;
     }
   }
@@ -972,6 +1063,9 @@ async function shutdown(signal: string): Promise<void> {
     Array.from(registry.values())
       .filter((s) => s.containerName)
       .map((s) => docker("rm", "-f", s.containerName!).catch(() => {}))
+  );
+  await Promise.all(
+    Array.from(registry.values()).map((s) => releaseProfileLock(s.profileDir, s.sessionId).catch(() => {}))
   );
   process.exit(0);
 }
