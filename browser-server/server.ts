@@ -823,6 +823,38 @@ async function adoptIdleSession(session: Session, idle: Session): Promise<string
   return slot0.name;
 }
 
+// Phase D — dynamic scaling: stop idle pre-warmed containers beyond the
+// standing 3 for a profileDir. Called when demand drops so the pool resolves
+// back to the standing 3 always-on containers. Only stops sessions with
+// status "idle" (pre-warmed, never adopted by a real session).
+async function scaleDownIdleSessions(profileDir: string, keepStanding: number = 3): Promise<{ stopped: number }> {
+  const idleSessionId = idleByProfileDir.get(profileDir);
+  if (!idleSessionId) return { stopped: 0 };
+  const idle = registry.get(idleSessionId);
+  if (!idle || idle.status !== "idle") return { stopped: 0 };
+
+  // Sort slot containers by slot index — keep the first `keepStanding`, stop
+  // the rest. Slot containers are a Map; convert to sorted array.
+  const slots = [...idle.slotContainers.entries()].sort(([a], [b]) => a - b);
+  const toStop = slots.slice(keepStanding);
+  let stopped = 0;
+
+  for (const [slot, info] of toStop) {
+    try {
+      await docker("rm", "-f", info.name).catch(() => {});
+      stopped += 1;
+    } catch {
+      /* best effort — container may already be gone */
+    }
+    idle.slotContainers.delete(slot);
+  }
+
+  if (stopped > 0) {
+    registry.set(idleSessionId, idle);
+  }
+  return { stopped };
+}
+
 async function stopInternal(sessionId: string, force: boolean): Promise<void> {
   // TASK_118 B8-2 — close this session's dedicated device listener (if any)
   // unconditionally, before either branch below: an orphaned listener must
@@ -1350,6 +1382,19 @@ const server = createServer(async (req, res) => {
           await releaseProfileLock(prewarmProfileDir, prewarmSessionId).catch(() => {});
           json(res, 500, { error: e instanceof Error ? e.message : "prewarm failed" });
         }
+        return;
+      }
+      if (url === "/sessions/scale-down") {
+        // Phase D — scale down idle pre-warmed containers beyond the standing
+        // 3 for this profileDir, so the pool resolves back to 3 always-on.
+        const scaleDownProfileDir = String(body.profileDir ?? "");
+        const keepStanding = Math.max(1, Number(body.keepStanding ?? 3));
+        if (!scaleDownProfileDir) {
+          json(res, 400, { error: "profileDir is required" });
+          return;
+        }
+        const result = await scaleDownIdleSessions(scaleDownProfileDir, keepStanding);
+        json(res, 200, { ok: true, stopped: result.stopped, keepStanding });
         return;
       }
       if (url === "/sessions/stop" || url === "/sessions/kill") {

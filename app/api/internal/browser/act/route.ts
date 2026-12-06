@@ -256,6 +256,43 @@ export async function POST(req: Request) {
     }
   }
 
+  if (action === "scale-down") {
+    // Phase D — scale down idle pre-warmed containers beyond the standing 3
+    // for this profile, so the pool resolves back to 3 always-on when demand
+    // drops. Called by the solver-worker poll loop.
+    const userId = typeof body.userId === "string" ? body.userId : "";
+    const sessionId = typeof body.sessionId === "string" ? body.sessionId : "";
+    const profileKey = typeof body.profileKey === "string" ? body.profileKey : "";
+    const keepStanding = typeof body.keepStanding === "number" ? body.keepStanding : Number(body.keepStanding ?? 3);
+    if (!userId || !sessionId || !profileKey) {
+      return NextResponse.json({ error: "missing_user_or_session_or_profile" }, { status: 400 });
+    }
+    try {
+      forwarded.profileDir = await resolveProfileDir(
+        typeof body.profileDir === "string" ? body.profileDir : "",
+        profileKey,
+        userId,
+        sessionId,
+      );
+    } catch (err) {
+      const message = err instanceof Error ? err.message : "profile_dir_invalid";
+      return NextResponse.json({ error: message }, { status: 400 });
+    }
+    try {
+      const res = await fetch(`${BROWSER_SERVER_URL}/sessions/scale-down`, {
+        method: "POST",
+        headers: { "content-type": "application/json", authorization: `Bearer ${BROWSER_SERVER_TOKEN}` },
+        body: JSON.stringify({ sessionId, userId, profileDir: forwarded.profileDir, keepStanding }),
+        signal: AbortSignal.timeout(120_000),
+      });
+      const data = await res.json().catch(() => ({ error: `browser_server_${res.status}` }));
+      return NextResponse.json(data, { status: res.status });
+    } catch (err) {
+      const message = err instanceof Error ? err.message : "browser_server_unreachable";
+      return NextResponse.json({ error: `browser_server_unreachable: ${message}` }, { status: 502 });
+    }
+  }
+
   if (action === "start") {
     const userId = typeof body.userId === "string" ? body.userId : "";
     const sessionId = typeof body.sessionId === "string" ? body.sessionId : "";
