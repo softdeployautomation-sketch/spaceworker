@@ -134,7 +134,8 @@ export async function POST(req: Request) {
   // killed before finally{} ran. Before rejecting the launch, clear that stale
   // flag only when neither the DB nor the browser runtime has a live session
   // for this profile. The browser-server's own profile lock remains the
-  // final safety check.
+  // final safety check. Additionally, positively refuse the launch if a
+  // Spacebreaker solver job has this profile leased (B3).
   if (profile.status === "in_use") {
     const activeDb = await prisma.browserSession.count({
       where: { profileId: profile.id, status: { in: ["starting", "running"] } },
@@ -142,6 +143,34 @@ export async function POST(req: Request) {
     const recentlyAcquired =
       profile.lastUsedAt !== null && Date.now() - profile.lastUsedAt.getTime() < 20_000;
     if (activeDb === 0 && !recentlyAcquired) {
+      // B3 — ask Spacebreaker whether a running solver job has this profile
+      // leased. If so, refuse the interactive launch with 409 profile_in_use
+      // and leave the solver untouched.
+      const sbAgentToken = process.env.SB_AGENT_TOKEN;
+      const sbPublicUrl = process.env.SB_PUBLIC_URL;
+      if (sbAgentToken && sbPublicUrl) {
+        try {
+          const busyRes = await fetch(
+            `${sbPublicUrl.replace(/\/+$/, "")}/api/agent.php?action=profile_busy&profile_id=${encodeURIComponent(profile.id)}`,
+            {
+              headers: { "X-SB-Agent-Token": sbAgentToken },
+              signal: AbortSignal.timeout(5_000),
+            },
+          );
+          if (busyRes.ok) {
+            const busy = await busyRes.json();
+            if (busy && busy.busy === true) {
+              return NextResponse.json(
+                { error: "This profile is already in use by another job or session" },
+                { status: 409 },
+              );
+            }
+          }
+        } catch {
+          // Best-effort: if Spacebreaker is unreachable, fall through to the
+          // existing stale-clear checks below rather than blocking the launch.
+        }
+      }
       const runtime = await browserRuntime.list();
       if (runtime.ok) {
         const data = runtime.data as { sessions?: Array<{ status?: string; profileDir?: string }> } | undefined;

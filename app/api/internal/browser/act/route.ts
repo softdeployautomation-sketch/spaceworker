@@ -24,6 +24,8 @@ export const maxDuration = 300;
 
 const ACT_URL = process.env.BROWSER_ACT_URL ?? "http://127.0.0.1:3405";
 const ACT_TOKEN = process.env.BROWSER_ACT_TOKEN ?? "";
+const BROWSER_SERVER_URL = process.env.BROWSER_SERVER_URL ?? "http://127.0.0.1:3401";
+const BROWSER_SERVER_TOKEN = process.env.BROWSER_SERVER_TOKEN ?? "";
 const PROFILE_ROOT = process.env.AUTOMATION_PROFILE_ROOT ?? "/var/spaceworker/automation-profiles";
 const APP_BASE_URL = (process.env.APP_BASE_URL ?? "https://spaceworker.top").replace(/\/+$/, "");
 
@@ -215,6 +217,45 @@ export async function POST(req: Request) {
   }
 
   const forwarded: Record<string, unknown> = { ...body };
+
+  if (action === "prewarm") {
+    // Phase B — pre-warm N containers for a profile via browser-server.
+    // Called when a flow is published/enabled so Chrome windows exist before
+    // any user session begins. Returns per-slot noVNC ports.
+    const userId = typeof body.userId === "string" ? body.userId : "";
+    const sessionId = typeof body.sessionId === "string" ? body.sessionId : "";
+    const profileKey = typeof body.profileKey === "string" ? body.profileKey : "";
+    const slots = typeof body.slots === "number" ? body.slots : Number(body.slots ?? 3);
+    const proxyServerValue = typeof body.proxyServerValue === "string" ? body.proxyServerValue : "";
+    if (!userId || !sessionId || !profileKey) {
+      return NextResponse.json({ error: "missing_user_or_session_or_profile" }, { status: 400 });
+    }
+    try {
+      forwarded.profileDir = await resolveProfileDir(
+        typeof body.profileDir === "string" ? body.profileDir : "",
+        profileKey,
+        userId,
+        sessionId,
+      );
+    } catch (err) {
+      const message = err instanceof Error ? err.message : "profile_dir_invalid";
+      return NextResponse.json({ error: message }, { status: 400 });
+    }
+    try {
+      const res = await fetch(`${BROWSER_SERVER_URL}/sessions/prewarm`, {
+        method: "POST",
+        headers: { "content-type": "application/json", authorization: `Bearer ${BROWSER_SERVER_TOKEN}` },
+        body: JSON.stringify({ sessionId, userId, profileDir: forwarded.profileDir, slots, proxyServerValue }),
+        signal: AbortSignal.timeout(120_000),
+      });
+      const data = await res.json().catch(() => ({ error: `browser_server_${res.status}` }));
+      return NextResponse.json(data, { status: res.status });
+    } catch (err) {
+      const message = err instanceof Error ? err.message : "browser_server_unreachable";
+      return NextResponse.json({ error: `browser_server_unreachable: ${message}` }, { status: 502 });
+    }
+  }
+
   if (action === "start") {
     const userId = typeof body.userId === "string" ? body.userId : "";
     const sessionId = typeof body.sessionId === "string" ? body.sessionId : "";
