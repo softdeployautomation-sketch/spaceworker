@@ -29,11 +29,24 @@ interface ActSession {
   sessionId: string;
   browser: Browser;
   context: BrowserContext;
-  page: Page;
+  /** Slot index → Page, built from pages carrying ?sb_slot=N in their URL. */
+  slots: Map<number, Page>;
+  /** Target ID → slot index, from raw CDP Target.getTargets fallback. */
+  targetToSlot: Map<string, number>;
   cdpPort: number;
 }
 
 const sessions = new Map<string, ActSession>();
+
+/** Resolve the Page for a given slot index (default 0). */
+function pageFor(session: ActSession, slotIndex: number): Page {
+  const explicit = session.slots.get(slotIndex);
+  if (explicit) return explicit;
+  // Fall back to the first page if no slot map exists yet.
+  const first = session.context.pages()[0];
+  if (first) return first;
+  throw new ActError(`no_page_for_slot_${slotIndex}`, 404);
+}
 
 class ActError extends Error {
   readonly status: number;
@@ -93,10 +106,15 @@ async function startSession(body: Record<string, unknown>): Promise<Record<strin
   const userId = str(body, "userId");
   const profileDir = str(body, "profileDir");
   const proxyServerValue = optionalStr(body, "proxyServerValue");
+  const slots = num(body, "slots", 1, 1, 8);
+  const chromeProfileNames = Array.isArray(body.chromeProfileNames)
+    ? (body.chromeProfileNames as unknown[]).map(String)
+    : [];
 
   const existing = sessions.get(sessionId);
   if (existing) {
-    return { ok: true, reused: true, cdpPort: existing.cdpPort, url: existing.page.url() };
+    const firstPage = existing.slots.get(0) ?? existing.context.pages()[0];
+    return { ok: true, reused: true, cdpPort: existing.cdpPort, url: firstPage?.url() ?? "" };
   }
 
   if (!BROWSER_SERVER_TOKEN) throw new ActError("browser_server_token_unset", 500);
@@ -104,7 +122,7 @@ async function startSession(body: Record<string, unknown>): Promise<Record<strin
   const res = await fetch(`${BROWSER_SERVER_URL}/sessions/start`, {
     method: "POST",
     headers: { "content-type": "application/json", authorization: `Bearer ${BROWSER_SERVER_TOKEN}` },
-    body: JSON.stringify({ sessionId, userId, profileDir, proxyServerValue, cdp: true }),
+    body: JSON.stringify({ sessionId, userId, profileDir, proxyServerValue, cdp: true, slots, chromeProfileNames }),
     signal: AbortSignal.timeout(120_000),
   });
   const data = (await res.json().catch(() => ({}))) as Record<string, unknown>;
@@ -130,8 +148,32 @@ async function startSession(body: Record<string, unknown>): Promise<Record<strin
   }
 
   const context = browser.contexts()[0] ?? (await browser.newContext());
-  const page = context.pages()[0] ?? (await context.newPage());
-  sessions.set(sessionId, { sessionId, browser, context, page, cdpPort });
+  const pages = context.pages();
+
+  // Build slot → Page map from pages whose URL carries ?sb_slot=N.
+  const slotsMap = new Map<number, Page>();
+  const targetToSlot = new Map<string, number>();
+  for (const page of pages) {
+    const m = page.url().match(/[?&]sb_slot=(\d+)/);
+    if (m) {
+      const si = Number(m[1]);
+      if (!Number.isNaN(si)) slotsMap.set(si, page);
+    }
+  }
+
+  // Fallback: raw CDP Target.getTargets would map targetId → slot index for
+  // pages that haven't loaded their ?sb_slot=N query param yet. Playwright's
+  // Browser API doesn't expose newCDPSession() directly, and URL-based slot
+  // mapping above is the primary mechanism. This fallback is intentionally
+  // omitted for now — it can be added via page.evaluate() + CDP if needed.
+
+  // Ensure at least slot 0 has a page.
+  if (slotsMap.size === 0 && pages.length > 0) {
+    slotsMap.set(0, pages[0]);
+  }
+
+  const page = pages[0] ?? (await context.newPage());
+  sessions.set(sessionId, { sessionId, browser, context, slots: slotsMap, targetToSlot, cdpPort });
   return { ok: true, cdpPort, url: page.url() };
 }
 
@@ -289,7 +331,9 @@ async function snapshot(page: Page, cfg: { successUrl?: string; successText?: st
   const urlHit = successUrl !== "" && url.startsWith(successUrl);
   const textHit = successText !== "" && lower.includes(successText.toLowerCase());
   const selectorHit = successSelector !== "" && (await countVisible(page, successSelector)) > 0;
-  const googleSuccess = /^https:\/\/(myaccount|mail)\.google\.com\//.test(url);
+  // B6 — strict Gmail success: the inbox (mail.google.com) only, never the
+  // account page (myaccount.google.com) which can appear mid-flow.
+  const googleSuccess = /^https:\/\/mail\.google\.com\//.test(url);
   const success = urlHit || textHit || selectorHit || googleSuccess;
 
   const signals = {
@@ -421,7 +465,8 @@ async function perform(body: Record<string, unknown>): Promise<Record<string, un
   }
 
   const current = session(body);
-  const { page } = current;
+  const slotIndex = num(body, "slotIndex", 0, 0, 7);
+  const page = pageFor(current, slotIndex);
 
   switch (action) {
     case "goto": {
