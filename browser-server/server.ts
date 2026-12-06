@@ -27,6 +27,7 @@ import { randomBytes } from "crypto";
 import { dirname, resolve } from "path";
 import { chmod, mkdir, readFile, readdir, rm, stat, writeFile } from "fs/promises";
 import httpProxy from "http-proxy";
+import { WebSocket } from "ws";
 import { startRelayIngress } from "./relay-ingress";
 import {
   cdpDockerArgs,
@@ -91,6 +92,30 @@ function buildIceServersJson(): string {
   const servers: Array<Record<string, unknown>> = [{ urls: ["stun:stun.l.google.com:19302"] }];
   return JSON.stringify(servers);
 }
+
+/** Phase 2 — parse optional `slots` from the start body (default 1). */
+function numSlots(body: Record<string, unknown>): number {
+  const raw = typeof body.slots === "number" ? body.slots : Number(body.slots);
+  if (!Number.isFinite(raw) || raw < 1) return 1;
+  return Math.min(Math.floor(raw), 8);
+}
+
+/** Phase 2 — parse optional `chromeProfileNames` from the start body. */
+function chromeProfileNamesFromBody(body: Record<string, unknown>, slots: number): string[] {
+  const raw = body.chromeProfileNames;
+  if (!Array.isArray(raw)) {
+    const names: string[] = [];
+    for (let i = 0; i < slots; i += 1) {
+      names.push(i === 0 ? "Default" : `Profile ${i}`);
+    }
+    return names;
+  }
+  const names = raw.map((v) => (typeof v === "string" ? v : String(v))).slice(0, slots);
+  while (names.length < slots) {
+    names.push(names.length === 0 ? "Default" : `Profile ${names.length}`);
+  }
+  return names;
+}
 const BASE_PORT = Number(process.env.BROWSER_SESSION_BASE_PORT ?? 32000);
 // WebRTC media (the actual video/audio stream) needs its own UDP port range —
 // distinct from Neko's single TCP signaling/web port (8080, mapped per-session
@@ -147,7 +172,16 @@ interface Session {
    */
   userAgent: string | null;
   lang: string | null;
-  /** The host-loopback port the container's CDP forwarder is published on. */
+  /**
+   * Phase 2 — multi-profile slots. Number of profile windows to launch in the
+   * container (1 = single profile, default for all existing sessions). Each
+   * slot uses a distinct --profile-directory subdirectory within the same
+   * mounted profile dir: slot 0 = 'Default', slot 1 = 'Profile 1', etc.
+   */
+  slots: number;
+  /** Per-slot Chromium profile directory names, aligned with slot index. */
+  chromeProfileNames: string[];
+  /** The host-loopback port the container's CDP forwarder is published on (slot 0). */
   cdpHostPort: number | null;
   /**
    * TASK_239 — did the CONTAINER prove it can reach the proxy it was pointed
@@ -156,8 +190,12 @@ interface Session {
    */
   proxyReachable: boolean | null;
   pid: number | null;
+  /** Primary (slot 0) container name. */
   containerName: string | null;
+  /** Primary (slot 0) host port. */
   port: number | null;
+  /** Per-slot container info: slot index → { name, port, cdpHostPort }. Slot 0 mirrors containerName/port/cdpHostPort. */
+  slotContainers: Map<number, { name: string; port: number; cdpHostPort: number | null }>;
   status: string; // "starting" | "running" | "stopped"
   startedAt: number;
   // Neko's own login gate (separate from our app's auth) — generated once
@@ -249,6 +287,25 @@ function buildPlaywrightVncArgs(session: Session): string[] {
       swfwdPath: SWFWD_BIN,
     }),
   );
+  // Phase 2 — per-slot Chromium profile directories. slot 0 = 'Default',
+  // slots 1..N = 'Profile N'. Keep a single profile mount; each Chromium
+  // window uses --profile-directory to select its subdir within it.
+  const primaryProfile = session.chromeProfileNames[0] ?? "Default";
+  const hideBubble = "--hide-crash-restore-bubble --test-type";
+  let chromeFlags = session.proxyServerValue
+    ? `--proxy-server=${session.proxyServerValue} `
+    : "";
+  chromeFlags += `--no-sandbox --disable-dev-shm-usage --disable-blink-features=AutomationControlled --disable-gpu --disable-software-rasterizer --disable-features=IsolateOrigins,site-per-process --window-size=1280,720 --profile-directory=${primaryProfile} ${hideBubble}`;
+  args.push(
+    "-e",
+    "CHROME_PROFILE_DIR=/home/user/chrome-profile",
+    "-e",
+    `CHROME_FLAGS=${chromeFlags.trim()}`,
+    "-e",
+    `CHROME_SLOTS=${session.slots}`,
+    "-e",
+    `CHROME_PROFILE_NAMES=${JSON.stringify(session.chromeProfileNames)}`,
+  );
   if (session.pinnedBrowserPath) {
     if (!session.pinnedRoot || !session.pinnedContainerRoot) {
       throw new Error("pinned_browser_mount_unconfigured");
@@ -313,6 +370,85 @@ function waitPortReady(port: number, timeoutMs: number): Promise<boolean> {
     };
     attempt();
   });
+}
+
+// Phase 2 step 2.5 — tile Chromium windows via raw CDP Browser.setWindowBounds.
+// Connects to the CDP forwarder's published port, fetches /json/version for the
+// browser WebSocket URL (Chrome's /json does NOT expose a "browser" target —
+// that only exists on /json/version), lists page targets, and arranges up to
+// 4 pages in a 2×2 grid at 640×360 each. Best-effort: a tiling failure never
+// fails session startup.
+async function tileBrowserWindows(cdpHostPort: number, maxSlots: number): Promise<void> {
+  // /json/version returns the browser-level target with its webSocketDebuggerUrl.
+  let version: { webSocketDebuggerUrl: string };
+  try {
+    version = await new Promise<{ webSocketDebuggerUrl: string }>((resolve, reject) => {
+      httpGet(
+        { host: "127.0.0.1", port: cdpHostPort, path: "/json/version", timeout: 5000 },
+        (res) => {
+          let data = "";
+          res.on("data", (chunk) => (data += chunk));
+          res.on("end", () => resolve(JSON.parse(data) as { webSocketDebuggerUrl: string }));
+          res.on("error", reject);
+        },
+      );
+    });
+  } catch {
+    return; // CDP not yet answerable — tiling is best-effort
+  }
+
+  let ws: WebSocket;
+  try {
+    ws = new WebSocket(version.webSocketDebuggerUrl);
+  } catch {
+    return;
+  }
+
+  const sendCommand = (method: string, params: Record<string, unknown>): Promise<unknown> =>
+    new Promise((resolve, reject) => {
+      const id = Math.floor(Math.random() * 1_000_000);
+      const once = (event: import("ws").WsEvent) => {
+        try {
+          const parsed = JSON.parse(event.data);
+          if (parsed.id === id) {
+            ws.removeEventListener("message", once);
+            if (parsed.error) reject(new Error(parsed.error.message));
+            else resolve(parsed.result);
+          }
+        } catch {
+          /* ignore malformed frames */
+        }
+      };
+      ws.addEventListener("message", once);
+      ws.send(JSON.stringify({ id, method, params }));
+      setTimeout(() => {
+        ws.removeEventListener("message", once);
+        reject(new Error(`cdp timeout: ${method}`));
+      }, 5000);
+    });
+
+  try {
+    await sendCommand("Target.setAutoAttach", { autoAttach: true, waitForDebuggerOnStart: false });
+    const targetsResult = (await sendCommand("Target.getTargets", {})) as {
+      targetInfos: Array<{ targetId: string; type: string; title: string; url: string }>;
+    };
+    const pages = targetsResult.targetInfos.filter((t) => t.type === "page").slice(0, maxSlots);
+    for (const [index, page] of pages.entries()) {
+      const { windowId } = (await sendCommand("Browser.getWindowForTarget", {
+        targetId: page.targetId,
+      })) as { windowId: number };
+      const col = index % 2;
+      const row = Math.floor(index / 2);
+      await sendCommand("Browser.setWindowBounds", {
+        windowId,
+        bounds: { left: col * 640, top: row * 360, width: 640, height: 360, windowState: "normal" },
+      });
+    }
+  } catch {
+    /* tiling failed — best-effort, session continues */
+  } finally {
+    ws.close();
+  }
 }
 
 // Chromium creates its own subdirectories/files inside the profile mount using
@@ -504,6 +640,7 @@ async function startInternalLocked(session: Session): Promise<string> {
   session.pid = process.pid; // registry owner; real work lives in the docker container
   session.containerName = containerName(session.sessionId);
   session.port = allocatePort();
+  session.slotContainers = new Map();
   if (session.cdp) {
     // Fail FAST, before any container exists: a live clone whose forwarder is
     // not on disk would otherwise come up as a browser nothing can reach, and
@@ -529,43 +666,51 @@ async function startInternalLocked(session: Session): Promise<string> {
   session.status = "starting";
   registry.set(session.sessionId, session);
 
-  // A proxied session's whole path (Chromium -> exit-node SOCKS proxy -> real
-  // WireGuard tunnel to a free-tier VPN server) has a real, confirmed-live
-  // failure mode that plain "direct connection" sessions never hit: the
-  // free-tier VPN node can have brief, intermittent stalls (verified
-  // 2026-09-07 — the exact same proxy address alternated between working and
-  // timing out seconds apart, no code or config change in between). If that
-  // stall happens to land inside this container's Chromium cold-start
-  // window, the whole session fails even though the proxy is fine moments
-  // later. One retry with a fresh container gives a second, independent
-  // window rather than failing outright on what's often a transient blip —
-  // this is NOT a fix for the underlying VPN node's reliability (that's a
-  // real, separate, ongoing limitation of the free tier), just resilience
-  // against the specific timing collision.
+  // Phase 2 step 2.4 / B4 — launch one Chromium container per slot, each with
+  // its own --profile-directory. Slot 0 = 'Default' (the primary container
+  // that browser-act connects to via CDP). Slots 1..N-1 each get their own
+  // container with --profile-directory='Profile N'.
   const MAX_LAUNCH_ATTEMPTS = session.proxyServerValue ? 2 : 1;
   let lastErr: unknown;
   for (let attempt = 1; attempt <= MAX_LAUNCH_ATTEMPTS; attempt++) {
     try {
-      const id = await docker(...buildPlaywrightVncArgs(session));
-      if (!id) {
-        throw new Error("docker did not return a container id");
+      const launched: Array<{ slot: number; name: string; port: number; cdpHostPort: number | null }> = [];
+      for (let slot = 0; slot < session.slots; slot += 1) {
+        const slotSession: Session = {
+          ...session,
+          containerName: containerName(`${session.sessionId}-s${slot}`),
+          port: allocatePort(),
+          cdpHostPort: session.cdp && slot === 0 ? allocateCdpHostPort() : null,
+          // Only slot 0 gets the CDP forwarder; additional slots are profile-only.
+          cdp: session.cdp && slot === 0,
+        };
+        const id = await docker(...buildPlaywrightVncArgs(slotSession));
+        if (!id) {
+          throw new Error(`docker did not return a container id for slot ${slot}`);
+        }
+        const slotContainerName = slotSession.containerName;
+        if (!slotContainerName) throw new Error(`slot ${slot} has no container name`);
+        const slotPort = slotSession.port;
+        if (!slotPort) throw new Error(`slot ${slot} has no port`);
+        if (!(await waitRunning(slotContainerName))) {
+          throw new Error(`slot ${slot} container never reached running state`);
+        }
+        if (!(await waitPortReady(slotPort, 20_000))) {
+          throw new Error(`slot ${slot} noVNC stream server never became reachable`);
+        }
+        launched.push({ slot, name: slotContainerName, port: slotPort, cdpHostPort: slotSession.cdpHostPort });
       }
-      if (!(await waitRunning(session.containerName))) {
-        throw new Error("container never reached running state");
-      }
-      // Container process is up, but noVNC's web server inside it may still
-      // be booting — wait for the actual stream port to answer before telling
-      // the frontend it's safe to connect. 20s budget:
-      // generous enough for a slow Chromium cold-start, short enough that a
-      // genuinely broken container still fails within a reasonable UI wait.
-      if (!(await waitPortReady(session.port, 20_000))) {
-        throw new Error("noVNC stream server never became reachable on its mapped port");
-      }
-      // The playwright-vnc image entrypoint launches Chromium/Xvfb/websockify
-      // directly, not supervisord, so the generated swfwd program never starts
-      // from the image's own config. Start the mounted forwarder explicitly for
-      // a CDP session and wait for the published port before reporting success.
-      if (session.cdp) {
+
+      // Record all slot containers on the session.
+      session.slotContainers = new Map(launched.map((l) => [l.slot, { name: l.name, port: l.port, cdpHostPort: l.cdpHostPort }]));
+      // Primary fields mirror slot 0.
+      const s0 = launched[0];
+      session.containerName = s0.name;
+      session.port = s0.port;
+      session.cdpHostPort = s0.cdpHostPort;
+
+      // CDP forwarder + tiling on slot 0 only.
+      if (session.cdp && session.cdpHostPort) {
         await docker(
           "exec",
           "-d",
@@ -579,20 +724,26 @@ async function startInternalLocked(session: Session): Promise<string> {
         if (!(await waitPortReady(session.cdpHostPort!, 15_000))) {
           throw new Error("swfwd CDP forwarder never became reachable on its published port");
         }
+        // Phase 2 step 2.5 — best-effort CDP tiling of page windows (2×2 @ 640×360).
+        // Does not fail session startup if tiling fails.
+        await tileBrowserWindows(session.cdpHostPort!, session.slots).catch(() => {});
       }
       session.proxyReachable = await probeContainerProxy(session.containerName!, session.proxyServerValue);
       session.status = "running";
       registry.set(session.sessionId, session);
-      return id;
+      return s0.name;
     } catch (e) {
       lastErr = e;
-      // best-effort cleanup so a failed attempt never leaves an orphaned
-      // container behind, whether or not this was the last attempt
+      // best-effort cleanup so a failed attempt never leaves orphaned containers
+      for (const slot of session.slotContainers.values()) {
+        await docker("rm", "-f", slot.name).catch(() => {});
+      }
       await docker("rm", "-f", session.containerName).catch(() => {});
     }
   }
   session.status = "stopped";
   session.containerName = null;
+  session.slotContainers = new Map();
   registry.set(session.sessionId, session);
   throw lastErr instanceof Error ? lastErr : new Error(String(lastErr));
 }
@@ -613,6 +764,30 @@ async function stopInternal(sessionId: string, force: boolean): Promise<void> {
     await docker("rm", "-f", containerName(sessionId)).catch(() => {});
     return;
   }
+  // B7 — graceful stop: SIGINT the Chrome PID inside the container, wait for
+  // exit (bounded ~10s), then docker rm -f. Keeps cookies/Login Data intact
+  // (cleanupProfileDir only touches Singleton* files, never Cookies/Login Data).
+  if (entry.containerName && entry.pid) {
+    try {
+      await docker("exec", entry.containerName, "kill", "-INT", String(entry.pid)).catch(() => {});
+      // Wait up to ~10s for Chrome to exit gracefully.
+      for (let i = 0; i < 20; i += 1) {
+        try {
+          const state = (await docker("inspect", "-f", "{{.State.Running}}", entry.containerName!)).trim();
+          if (state !== "true") break;
+        } catch {
+          break; // container already gone
+        }
+        await new Promise((r) => setTimeout(r, 500));
+      }
+    } catch {
+      // best effort; fall through to docker rm -f
+    }
+  }
+  // Stop all slot containers, not just slot 0.
+  for (const slot of entry.slotContainers.values()) {
+    await docker("rm", "-f", slot.name).catch(() => {});
+  }
   if (entry.containerName) {
     await docker("rm", "-f", entry.containerName).catch(() => {});
   }
@@ -625,6 +800,7 @@ async function stopInternal(sessionId: string, force: boolean): Promise<void> {
   await releaseProfileLock(entry.profileDir, entry.sessionId);
   entry.pid = null;
   entry.containerName = null;
+  entry.slotContainers = new Map();
   entry.status = "stopped";
   if (force) {
     registry.delete(sessionId);
@@ -904,6 +1080,8 @@ const server = createServer(async (req, res) => {
         // builder at all.
         const userAgent = typeof body.userAgent === "string" ? body.userAgent.slice(0, 512).trim() : "";
         const lang = typeof body.lang === "string" ? body.lang.slice(0, 64).trim() : "";
+        const slots = numSlots(body);
+        const chromeProfileNames = chromeProfileNamesFromBody(body, slots);
         if (!userId || !profileDir) {
           json(res, 400, { error: "userId and profileDir are required" });
           return;
@@ -957,11 +1135,14 @@ const server = createServer(async (req, res) => {
           restoreLastSession,
           userAgent: userAgent || null,
           lang: lang || null,
+          slots,
+          chromeProfileNames,
           cdpHostPort: null,
           proxyReachable: null,
           pid: null,
           containerName: null,
           port: null,
+          slotContainers: new Map(),
           status: "starting",
           startedAt: Date.now(),
         };
