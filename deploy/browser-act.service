@@ -1,0 +1,42 @@
+# Spacebreaker login automation — the browser-act service.
+#
+# Long-running, beside spaceworker-browser.service and screenshot-capture.service.
+# It holds the Playwright CDP connection to a browser started by browser-server.
+# The Next.js app never owns a browser; Spacebreaker's PHP worker talks to
+# app/api/internal/browser/act, which forwards here over loopback Bearer.
+#
+# Install:
+#   sudo cp deploy/browser-act.service /etc/systemd/system/
+#   sudo systemctl daemon-reload
+#   sudo systemctl enable --now browser-act.service
+#
+# One-time setup on the VPS:
+#   sudo mkdir -p /var/spaceworker/automation-profiles
+#   sudo chown -R trmm:trmm /var/spaceworker/automation-profiles
+# Add to /opt/spaceworker/.env:
+#   BROWSER_ACT_TOKEN=<openssl rand -hex 32>
+#   SPACEBREAKER_BROWSER_TOKEN=<openssl rand -hex 32>
+# (the PHP worker uses the same SPACEBREAKER_BROWSER_TOKEN; browser-act uses
+#  BROWSER_ACT_TOKEN and the existing BROWSER_SERVER_TOKEN).
+[Unit]
+Description=SpaceWorker browser-act service — Playwright CDP actions for Spacebreaker login automation
+After=network.target spaceworker-browser.service
+Wants=spaceworker-browser.service
+
+[Service]
+Type=simple
+User=trmm
+WorkingDirectory=/opt/spaceworker
+EnvironmentFile=/opt/spaceworker/.env
+# browser-act only uses the Playwright CLIENT over CDP, so it does not need the
+# Chromium install path. It must not start its own browser.
+ExecStart=/usr/bin/npx tsx browser-act/server.ts
+Restart=always
+RestartSec=5
+# A single action is bounded inside server.ts (page timeouts + 120s route cap).
+TimeoutStopSec=30
+NoNewPrivileges=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target

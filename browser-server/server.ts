@@ -31,6 +31,9 @@ import { startRelayIngress } from "./relay-ingress";
 import {
   cdpDockerArgs,
   pinnedDockerArgs,
+  CONTAINER_CDP_PORT,
+  CONTAINER_DEVTOOLS_PORT,
+  CONTAINER_SWFWD_PATH,
 } from "./chromium-session-config";
 import {
   ensurePinnedBrowser,
@@ -469,6 +472,25 @@ async function startInternal(session: Session): Promise<string> {
       // genuinely broken container still fails within a reasonable UI wait.
       if (!(await waitPortReady(session.port, 20_000))) {
         throw new Error("noVNC stream server never became reachable on its mapped port");
+      }
+      // The playwright-vnc image entrypoint launches Chromium/Xvfb/websockify
+      // directly, not supervisord, so the generated swfwd program never starts
+      // from the image's own config. Start the mounted forwarder explicitly for
+      // a CDP session and wait for the published port before reporting success.
+      if (session.cdp) {
+        await docker(
+          "exec",
+          "-d",
+          session.containerName!,
+          CONTAINER_SWFWD_PATH,
+          "-listen",
+          `0.0.0.0:${CONTAINER_CDP_PORT}`,
+          "-target",
+          `127.0.0.1:${CONTAINER_DEVTOOLS_PORT}`,
+        );
+        if (!(await waitPortReady(session.cdpHostPort!, 15_000))) {
+          throw new Error("swfwd CDP forwarder never became reachable on its published port");
+        }
       }
       session.proxyReachable = await probeContainerProxy(session.containerName!, session.proxyServerValue);
       session.status = "running";

@@ -1,6 +1,10 @@
 # Task Plan: Private Browser Replacement — Research & Findings
 
-**Status:** PLAN — research complete, no code changes yet  
+**Status:** SUPERSEDED for the anti-bot problem by `task/PLAN_SESSION_LOGIN_AND_REAL_PC_BROWSER.md` (2026-12-04)
+**Note:** The playwright-vnc/noVNC replacement described here was implemented and is
+live, but it did **not** solve bank/work-site flagging. noVNC is only the display
+transport; the website sees Chromium/Linux/root/`--disable-gpu`/datacenter-IP. See the
+new plan’s Workstream B for the Real-PC Browser Node direction.
 **Repo:** `/Users/mikeolab/spaceworker`  
 **Playbook:** `HOW_WE_MOVE_FAST.md` (read before every edit)  
 **Mode:** Research & plan only — implementation not started
@@ -404,7 +408,7 @@ Per `HOW_WE_MOVE_FAST.md`, every edit follows this pattern:
 | Direct server renamed | Shows "USA · <State>" via geolocation |
 | Code pushed | Commit 18c4805 on `main` |
 | Black screen fix | VERIFIED — Chrome renders in VNC stream |
-| WebSocket path fix | `connectUrlFor` appends `?path=/browser/<sessionId>/` so noVNC uses correct WebSocket path |
+| WebSocket path fix | VERIFIED — `wss://spaceworker.top/browser/<sessionId>/` → 101 Switching Protocols + RFB via nginx → browser-server → container |
 
 ---
 
@@ -420,7 +424,7 @@ Per `HOW_WE_MOVE_FAST.md`, every edit follows this pattern:
 
 | Edit # | File | Before | After | Status |
 |--------|------|--------|-------|--------|
-| 12 | `lib/browser-session-serialize.ts` | `return \`${APP_BASE_URL}/browser/${sessionId}/vnc.html\`` | `return \`${APP_BASE_URL}/browser/${sessionId}/vnc.html?path=/browser/${sessionId}/\`` | In Progress |
+| 12 | `lib/browser-session-serialize.ts` | `return \`${APP_BASE_URL}/browser/${sessionId}/vnc.html\`` | `return \`${APP_BASE_URL}/browser/${sessionId}/vnc.html?path=/browser/${sessionId}/\`` | Done |
 
 
 

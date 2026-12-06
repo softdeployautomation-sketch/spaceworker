@@ -2,11 +2,18 @@
 
 import Link from "next/link";
 
-import { useNavItems, type NavItem } from "@/components/dashboard-nav";
+import { ShieldCheck } from "lucide-react";
+
+import {
+  useNavItems,
+  useSpacebreakerEligible,
+  type NavItem,
+} from "@/components/dashboard-nav";
 import { cn } from "@/lib/cn";
 
 export function Dock({ buildTarget }: { buildTarget?: string }) {
   const items = useNavItems(buildTarget);
+  const spacebreakerEligible = useSpacebreakerEligible();
 
   // Settings sits in its own dock group, separated by a divider — matching the
   // Desktop.design.html artboard (app icons, then a separator, then Settings).
@@ -22,6 +29,14 @@ export function Dock({ buildTarget }: { buildTarget?: string }) {
         {primary.map((item) => (
           <DockIcon key={item.href} {...item} />
         ))}
+        {spacebreakerEligible && (
+          <DockIcon
+            href="/api/spacebreaker"
+            label="Spacebreaker"
+            icon={ShieldCheck}
+            active={false}
+          />
+        )}
       </div>
       <div aria-hidden className="mx-1 w-px self-stretch bg-border" />
       {settings && <DockIcon {...settings} />}

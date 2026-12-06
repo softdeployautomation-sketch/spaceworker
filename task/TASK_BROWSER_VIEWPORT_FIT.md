@@ -1,7 +1,7 @@
 # TASK — Fit the noVNC stream to the panel/pop-out (zoom / cropping)
 
-**Status:** IN PROGRESS
-**Date:** 2026-12-03
+**Status:** DONE — code merged and deployed; live visual confirmation pending
+**Date:** 2026-12-03 (verified 2026-12-04)
 **Playbook:** `HOW_WE_MOVE_FAST.md` (read §0, §0a, §2, §3, §4, §7 before deploy)
 **Scope:** connect-URL construction only (`lib/browser-session-serialize.ts` + its test)
 
@@ -52,9 +52,9 @@ No change to Xvfb resolution, iframe layout, or browser flags.
 - [x] `npx tsc --noEmit -p .` (TSC_EXIT=0)
 - [x] Targeted test run (1 pass / 0 fail)
 - [x] Update this doc
-- [ ] ASK owner before deploy (playbook §2)
-- [ ] CI deploy `Build & Deploy`
-- [ ] Live verify: full remote Chrome window visible, letterboxed not cropped
+- [x] ASK owner before deploy (playbook §2)
+- [x] Deploy landed — verified in the deployed `.next` chunk: `connectUrlFor` contains `resize=scale`; `spaceworker` + `spaceworker-browser` both active (2026-12-04)
+- [ ] Live visual verify: full remote Chrome window visible, letterboxed not cropped (owner/panel check)
 
 ---
 
@@ -82,7 +82,9 @@ No change to Xvfb resolution, iframe layout, or browser flags.
 - [x] `npx tsc --noEmit -p .` → `TSC_EXIT=0`
 - [x] `npx tsx --test tests/browser-session-serialize.test.ts` → `# pass 1 / # fail 0`
 
-### Live (pending deploy)
+### Live (deploy verified 2026-12-04)
+- [x] Deployed bundle contains `resize=scale` in `connectUrlFor` (checked inside `/opt/spaceworker/.next/server/chunks/...`)
+- [x] `spaceworker` and `spaceworker-browser` services are active
 - [ ] Embedded dashboard panel shows the full 1280x720 desktop (scaled, no crop)
 - [ ] Pop-out tab shows the full desktop (scaled, no crop)
 - [ ] Mouse coordinates still land correctly after scaling (noVNC handles this internally)

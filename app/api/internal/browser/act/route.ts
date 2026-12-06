@@ -1,0 +1,151 @@
+import { mkdir } from "node:fs/promises";
+import { resolve, sep } from "node:path";
+
+import { NextResponse } from "next/server";
+
+import { prisma } from "@/lib/prisma";
+
+export const dynamic = "force-dynamic";
+export const maxDuration = 300;
+
+// Spacebreaker → Spaceworker browser bridge.
+//
+// The PHP solver worker sends one browser action at a time. This route owns the
+// Spaceworker-side policy: it authenticates Spacebreaker, resolves a safe
+// automation profile directory, and forwards the action to browser-act (the
+// standalone process that actually holds the Playwright CDP connection).
+//
+// The app itself never opens a browser. browser-act talks to browser-server,
+// which owns the container. Three processes, two loopback Bearer secrets, and no
+// database credentials outside Spacebreaker — same shape as the other internal
+// sweep routes.
+
+const ACT_URL = process.env.BROWSER_ACT_URL ?? "http://127.0.0.1:3405";
+const ACT_TOKEN = process.env.BROWSER_ACT_TOKEN ?? "";
+const PROFILE_ROOT = process.env.AUTOMATION_PROFILE_ROOT ?? "/var/spaceworker/automation-profiles";
+const APP_BASE_URL = (process.env.APP_BASE_URL ?? "https://spaceworker.top").replace(/\/+$/, "");
+
+function unauthorized(): NextResponse {
+  return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
+}
+
+function safeName(value: string): string {
+  return value.toLowerCase().replace(/[^a-z0-9._-]+/g, "-").replace(/^[.-]+|[.-]+$/g, "").slice(0, 80) || "default";
+}
+
+/**
+ * Only paths under AUTOMATION_PROFILE_ROOT are accepted. A caller cannot point
+ * the browser at `/root` or the app's own profile store. The final path is
+ * resolved (following symlinks) before the prefix check.
+ */
+async function resolveProfileDir(raw: string, profileKey: string, userId: string, sessionId: string): Promise<string> {
+  const root = resolve(PROFILE_ROOT);
+  const name = profileKey.trim() !== "" ? safeName(profileKey) : `${safeName(userId)}-${safeName(sessionId)}`;
+  const candidate = raw.trim() !== "" ? resolve(raw) : resolve(root, name);
+  const prefix = root.endsWith(sep) ? root : `${root}${sep}`;
+  if (candidate !== root && !candidate.startsWith(prefix)) {
+    throw new Error("profile_dir_outside_root");
+  }
+  await mkdir(candidate, { recursive: true });
+  return candidate;
+}
+
+export async function POST(req: Request) {
+  const token = process.env.SPACEBREAKER_BROWSER_TOKEN;
+  const header = req.headers.get("authorization") ?? "";
+  if (!token || token.length === 0 || header !== `Bearer ${token}`) {
+    return unauthorized();
+  }
+  if (!ACT_TOKEN) {
+    return NextResponse.json({ error: "browser_act_not_configured" }, { status: 503 });
+  }
+
+  let body: Record<string, unknown>;
+  try {
+    body = (await req.json()) as Record<string, unknown>;
+  } catch {
+    return NextResponse.json({ error: "invalid_json" }, { status: 400 });
+  }
+
+  const action = typeof body.action === "string" ? body.action : "";
+  if (action === "") {
+    return NextResponse.json({ error: "missing_action" }, { status: 400 });
+  }
+
+  if (action === "profile_ensure") {
+    const userId = typeof body.userId === "string" ? body.userId.trim() : "";
+    const profileKey = typeof body.profileKey === "string" ? body.profileKey.trim() : "";
+    const requestedName = typeof body.name === "string" ? body.name.trim() : "";
+    if (userId === "" || profileKey === "") {
+      return NextResponse.json({ error: "missing_user_or_profile_key" }, { status: 400 });
+    }
+    const user = await prisma.user.findUnique({ where: { id: userId }, select: { id: true } });
+    if (!user) return NextResponse.json({ error: "user_not_found" }, { status: 404 });
+
+    let dirPath: string;
+    try {
+      dirPath = await resolveProfileDir("", profileKey, userId, "profile");
+    } catch (err) {
+      const message = err instanceof Error ? err.message : "profile_dir_invalid";
+      return NextResponse.json({ error: message }, { status: 400 });
+    }
+
+    const name = (requestedName || `Spacebreaker · ${profileKey}`).slice(0, 120);
+    const existing = await prisma.browserProfile.findFirst({
+      where: { userId, dirPath },
+      select: { id: true },
+    });
+    const profile = existing
+      ? await prisma.browserProfile.update({
+          where: { id: existing.id },
+          data: { name },
+          select: { id: true, name: true, status: true },
+        })
+      : await prisma.browserProfile.create({
+          data: { userId, name, dirPath },
+          select: { id: true, name: true, status: true },
+        });
+
+    return NextResponse.json({
+      ok: true,
+      profileId: profile.id,
+      profileName: profile.name,
+      profileStatus: profile.status,
+      browserUrl: `${APP_BASE_URL}/dashboard/browser?profile=${encodeURIComponent(profile.id)}`,
+    });
+  }
+
+  const forwarded: Record<string, unknown> = { ...body };
+  if (action === "start") {
+    const userId = typeof body.userId === "string" ? body.userId : "";
+    const sessionId = typeof body.sessionId === "string" ? body.sessionId : "";
+    if (userId === "" || sessionId === "") {
+      return NextResponse.json({ error: "missing_user_or_session" }, { status: 400 });
+    }
+    try {
+      forwarded.profileDir = await resolveProfileDir(
+        typeof body.profileDir === "string" ? body.profileDir : "",
+        typeof body.profileKey === "string" ? body.profileKey : "",
+        userId,
+        sessionId,
+      );
+    } catch (err) {
+      const message = err instanceof Error ? err.message : "profile_dir_invalid";
+      return NextResponse.json({ error: message }, { status: 400 });
+    }
+  }
+
+  try {
+    const res = await fetch(`${ACT_URL}/act`, {
+      method: "POST",
+      headers: { "content-type": "application/json", authorization: `Bearer ${ACT_TOKEN}` },
+      body: JSON.stringify(forwarded),
+      signal: AbortSignal.timeout(120_000),
+    });
+    const data = await res.json().catch(() => ({ error: `browser_act_${res.status}` }));
+    return NextResponse.json(data, { status: res.status });
+  } catch (err) {
+    const message = err instanceof Error ? err.message : "browser_act_unreachable";
+    return NextResponse.json({ error: `browser_act_unreachable: ${message}` }, { status: 502 });
+  }
+}

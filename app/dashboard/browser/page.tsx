@@ -22,13 +22,14 @@ export const dynamic = "force-dynamic";
 export default async function BrowserPage({
   searchParams,
 }: {
-  searchParams: Promise<{ tab?: string }>;
+  searchParams: Promise<{ tab?: string; profile?: string }>;
 }) {
   const session = await getSession();
   if (!session) redirect("/login");
 
-  const { tab: rawTab } = await searchParams;
+  const { tab: rawTab, profile: rawProfile } = await searchParams;
   const tab = rawTab === "profiles" ? "profiles" : "session";
+  const initialProfileId = typeof rawProfile === "string" ? rawProfile : "";
 
   const [user, profiles, sessions] = await Promise.all([
     prisma.user.findUnique({ where: { id: session.userId }, select: { tier: true } }),
@@ -118,6 +119,7 @@ export default async function BrowserPage({
         <BrowserSessionPanel
           entitled={entitled}
           directServerLocation={directServerLocation}
+          initialProfileId={initialProfileId}
           exitNodes={listExitNodes().map((n) => ({
             id: n.id,
             city: n.city,

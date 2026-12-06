@@ -66,6 +66,7 @@ export default function BrowserSessionPanel({
   exitNodes,
   initialProfiles,
   initialSessions,
+  initialProfileId = "",
 }: {
   /** Server-computed `browser` entitlement (TASK_184 A6.3) — replaces `tier`. */
   entitled: boolean;
@@ -74,6 +75,8 @@ export default function BrowserSessionPanel({
   exitNodes: ExitNode[];
   initialProfiles: Profile[];
   initialSessions: Session[];
+  /** Deep-link target from the Sessions tab; selects this profile when present. */
+  initialProfileId?: string;
 }) {
   const confirm = useConfirm();
   const [profiles, setProfiles] = useState<Profile[]>(initialProfiles);
@@ -85,8 +88,10 @@ export default function BrowserSessionPanel({
   // via an effect, so there's no "set state during an effect" render cascade.
   const initialPreset = useMemo(
     () =>
-      initialProfiles.find((p) => p.status === "idle") ?? initialProfiles[0],
-    [initialProfiles]
+      initialProfiles.find((p) => p.id === initialProfileId) ??
+      initialProfiles.find((p) => p.status === "idle") ??
+      initialProfiles[0],
+    [initialProfiles, initialProfileId]
   );
 
   const [selectedProfileId, setSelectedProfileId] = useState(

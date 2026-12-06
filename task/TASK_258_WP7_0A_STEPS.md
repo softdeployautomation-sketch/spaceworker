@@ -1,0 +1,1 @@
+| 2026-11-23 | SpaceWorker Batch 1.5 — MSS admin tabs | DONE | Proxy routes (app/api/admin/mss/route.ts + [...path]/route.ts), admin-panel.tsx MSS prompts + infra sub-tabs (service state, kill switch, VM control, stats), lib/env.ts + .env.example MSS_SERVICE_TOKEN. tsc: 4 pre-existing sub/setSub redeclare errors only, none from this batch. Ready for commit. |

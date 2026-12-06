@@ -11,12 +11,17 @@ function getBaseDir(): string {
 }
 
 const BASE_DIR = getBaseDir();
+const AUTOMATION_BASE_DIR =
+  process.env.AUTOMATION_PROFILE_ROOT ?? "/var/spaceworker/automation-profiles";
 
 // Guard against path traversal. Call before any fs operation.
+// Automation profiles live under a sibling root because Spacebreaker's solver
+// writes them; both roots are app-owned, and nothing outside them is allowed.
 export function assertSafePath(dirPath: string): void {
-  const normalizedBase = resolve(BASE_DIR);
   const normalized = resolve(dirPath);
-  if (!normalized.startsWith(normalizedBase + sep)) {
+  const roots = [resolve(BASE_DIR), resolve(AUTOMATION_BASE_DIR)];
+  const allowed = roots.some((root) => normalized.startsWith(root + sep));
+  if (!allowed) {
     throw new Error("Path traversal detected");
   }
 }

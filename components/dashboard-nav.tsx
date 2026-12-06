@@ -1,5 +1,7 @@
 "use client";
 
+import { useEffect, useState } from "react";
+
 import Link from "next/link";
 import { usePathname } from "next/navigation";
 
@@ -12,6 +14,7 @@ import {
   Monitor,
   Search,
   Settings,
+  ShieldCheck,
   Zap,
   type LucideIcon,
 } from "lucide-react";
@@ -157,6 +160,46 @@ export function DashboardNav({
           <span>{item.label}</span>
         </Link>
       ))}
+      <SpacebreakerNavLink isMobile={isMobile} />
     </nav>
+  );
+}
+
+export function useSpacebreakerEligible(): boolean {
+  const [eligible, setEligible] = useState(false);
+
+  useEffect(() => {
+    let alive = true;
+    fetch("/api/spacebreaker/status", { cache: "no-store" })
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data) => {
+        if (alive && data?.eligible) setEligible(true);
+      })
+      .catch(() => {});
+    return () => {
+      alive = false;
+    };
+  }, []);
+
+  return eligible;
+}
+
+function SpacebreakerNavLink({ isMobile }: { isMobile: boolean }) {
+  const eligible = useSpacebreakerEligible();
+
+  if (!eligible) return null;
+
+  return (
+    <a
+      href="/api/spacebreaker"
+      className={cn(
+        "flex items-center gap-3 rounded-lg px-3 py-2 text-sm font-medium transition-colors",
+        isMobile && "shrink-0 whitespace-nowrap",
+        "text-fg-muted hover:bg-black/5 hover:text-fg dark:hover:bg-white/5",
+      )}
+    >
+      <ShieldCheck className="h-4 w-4 shrink-0" aria-hidden="true" />
+      <span>Spacebreaker</span>
+    </a>
   );
 }
