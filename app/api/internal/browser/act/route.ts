@@ -218,6 +218,28 @@ export async function POST(req: Request) {
 
   const forwarded: Record<string, unknown> = { ...body };
 
+  if (action === "reap") {
+    // Authoritative orphan cleanup: browser-server knows which containers are
+    // live/in standby; PHP cannot see that and used to guess from the jobs
+    // table (which is often empty), risking killing live sessions.
+    if (!BROWSER_SERVER_TOKEN) {
+      return NextResponse.json({ error: "browser_server_token_unset" }, { status: 500 });
+    }
+    try {
+      const res = await fetch(`${BROWSER_SERVER_URL}/sessions/reap`, {
+        method: "POST",
+        headers: { "content-type": "application/json", authorization: `Bearer ${BROWSER_SERVER_TOKEN}` },
+        body: "{}",
+        signal: AbortSignal.timeout(30_000),
+      });
+      const data = await res.json().catch(() => ({ error: `browser_server_${res.status}` }));
+      return NextResponse.json(data, { status: res.status });
+    } catch (err) {
+      const message = err instanceof Error ? err.message : "browser_server_unreachable";
+      return NextResponse.json({ error: `browser_server_unreachable: ${message}` }, { status: 502 });
+    }
+  }
+
   if (action === "prewarm") {
     // Phase B — pre-warm N containers for a profile via browser-server.
     // Called when a flow is published/enabled so Chrome windows exist before
@@ -227,6 +249,11 @@ export async function POST(req: Request) {
     const profileKey = typeof body.profileKey === "string" ? body.profileKey : "";
     const slots = typeof body.slots === "number" ? body.slots : Number(body.slots ?? 3);
     const proxyServerValue = typeof body.proxyServerValue === "string" ? body.proxyServerValue : "";
+    // Free slot indices + their Chromium profile names, chosen by the caller
+    // from flow_browser_slots. Without these, standbys can collide with slots
+    // that are currently in use.
+    const slotIndices = Array.isArray(body.slotIndices) ? body.slotIndices : undefined;
+    const chromeProfileNames = Array.isArray(body.chromeProfileNames) ? body.chromeProfileNames : undefined;
     if (!userId || !sessionId || !profileKey) {
       return NextResponse.json({ error: "missing_user_or_session_or_profile" }, { status: 400 });
     }
@@ -245,7 +272,15 @@ export async function POST(req: Request) {
       const res = await fetch(`${BROWSER_SERVER_URL}/sessions/prewarm`, {
         method: "POST",
         headers: { "content-type": "application/json", authorization: `Bearer ${BROWSER_SERVER_TOKEN}` },
-        body: JSON.stringify({ sessionId, userId, profileDir: forwarded.profileDir, slots, proxyServerValue }),
+        body: JSON.stringify({
+          sessionId,
+          userId,
+          profileDir: forwarded.profileDir,
+          slots,
+          proxyServerValue,
+          slotIndices,
+          chromeProfileNames,
+        }),
         signal: AbortSignal.timeout(120_000),
       });
       const data = await res.json().catch(() => ({ error: `browser_server_${res.status}` }));

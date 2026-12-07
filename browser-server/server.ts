@@ -181,6 +181,12 @@ interface Session {
   slots: number;
   /** Per-slot Chromium profile directory names, aligned with slot index. */
   chromeProfileNames: string[];
+  /** Which leased slot this session owns. One session = one slot container. */
+  slotIndex: number;
+  /** Chromium `--profile-directory` for this session's slot. */
+  chromeProfileName: string;
+  /** Persistent per-slot profile dir under profileDir (shared across sessions). */
+  slotDir: string;
   /** The host-loopback port the container's CDP forwarder is published on (slot 0). */
   cdpHostPort: number | null;
   /**
@@ -207,11 +213,28 @@ interface Session {
 }
 
 const registry = new Map<string, Session>();
-// Phase B — pre-warmed idle containers, keyed by profileDir → sessionId.
-// Idle sessions hold containers that are launched but not yet connected to
-// browser-act. When a real session starts, it adopts these containers
-// (reusing their ports) instead of launching new ones — instant startup.
-const idleByProfileDir = new Map<string, string>();
+// Phase B — pre-warmed standby containers, one per (profileDir, slotIndex).
+// Standby containers are launched with CDP already published and swfwd already
+// forwarding, so a real session can adopt exactly one of them (instant start)
+// while the rest stay warm for other users. Keyed by `${profileDir}#${slot}`.
+interface StandbySlot {
+  key: string;
+  prewarmSessionId: string;
+  profileDir: string;
+  slotDir: string;
+  slotIndex: number;
+  chromeProfileName: string;
+  containerName: string;
+  port: number;
+  cdpHostPort: number;
+}
+const standbySlots = new Map<string, StandbySlot>();
+// Slot keys currently being launched, so concurrent prewarm calls don't race
+// into two containers for the same slot, and the orphan reaper doesn't remove
+// a container mid-launch.
+const launchingKeys = new Set<string>();
+// Container names that must never be reaped while a launch is in flight.
+const protectedContainers = new Set<string>();
 // TASK_118 B8-2 — device-listener close handles, keyed by sessionId, so
 // /sessions/stop and /sessions/kill can tear down that session's dedicated
 // relay-ingress listener alongside the container. Never left dangling: an
@@ -220,8 +243,28 @@ const idleByProfileDir = new Map<string, string>();
 const deviceListenerBySession = new Map<string, { port: number; close: () => void }>();
 let portCursor = 0;
 
+// Ports stay reserved for the lifetime of the process (or until the session
+// using them stops). Without this, a crashed/restarted browser-server could
+// hand out a port that a still-running orphan container is already holding,
+// which is exactly how `Bind for 0.0.0.0:32001 failed: port is already
+// allocated` happened.
+const reservedPorts = new Set<number>();
+const MAX_PORT_PROBES = 4096;
+
+function reserveFreePort(port: number | null): void {
+  if (port !== null && port !== undefined) reservedPorts.delete(port);
+}
+
 function allocatePort(): number {
-  return BASE_PORT + portCursor++;
+  for (let i = 0; i < MAX_PORT_PROBES; i += 1) {
+    const port = BASE_PORT + portCursor;
+    portCursor += 1;
+    if (!reservedPorts.has(port)) {
+      reservedPorts.add(port);
+      return port;
+    }
+  }
+  throw new Error("no_free_browser_port");
 }
 
 // media range are allocated together, so they stay in lockstep and never
@@ -241,8 +284,18 @@ const SWFWD_BIN =
 // start with a docker port-allocation error.
 const CDP_BASE_PORT = Number(process.env.BROWSER_CDP_BASE_PORT ?? 33000);
 
+let cdpCursor = 0;
+
 function allocateCdpHostPort(): number {
-  return CDP_BASE_PORT + (portCursor - 1);
+  for (let i = 0; i < MAX_PORT_PROBES; i += 1) {
+    const port = CDP_BASE_PORT + cdpCursor;
+    cdpCursor += 1;
+    if (!reservedPorts.has(port)) {
+      reservedPorts.add(port);
+      return port;
+    }
+  }
+  throw new Error("no_free_cdp_port");
 }
 
 function containerName(sessionId: string): string {
@@ -402,15 +455,45 @@ async function tileBrowserWindows(cdpHostPort: number, maxSlots: number): Promis
     return; // CDP not yet answerable — tiling is best-effort
   }
 
-  let ws: WebSocket;
+  const ws = new WebSocket(version.webSocketDebuggerUrl);
+  // `ws` never throws synchronously for a connection failure; it emits an
+  // unhandled 'error' event, which used to take down the whole browser-server
+  // process (`WebSocket was closed before the connection was established`).
+  const closeQuietly = (): void => {
+    try {
+      ws.close();
+    } catch {
+      /* already closed / never opened */
+    }
+  };
   try {
-    ws = new WebSocket(version.webSocketDebuggerUrl);
+    await new Promise<void>((resolve, reject) => {
+      const onOpen = (): void => {
+        ws.removeEventListener("error", onError);
+        resolve();
+      };
+      const onError = (): void => {
+        ws.removeEventListener("open", onOpen);
+        reject(new Error("cdp_ws_error"));
+      };
+      ws.addEventListener("open", onOpen);
+      ws.addEventListener("error", onError);
+      setTimeout(() => reject(new Error("cdp_ws_open_timeout")), 5_000).unref?.();
+    });
   } catch {
-    return;
+    closeQuietly();
+    return; // CDP socket never opened — tiling is best-effort
   }
+  // Permanent guard for the lifetime of the socket so a later transport error
+  // can never surface as an unhandled 'error' event.
+  ws.addEventListener("error", () => closeQuietly());
 
   const sendCommand = (method: string, params: Record<string, unknown>): Promise<unknown> =>
     new Promise((resolve, reject) => {
+      if (ws.readyState !== WebSocket.OPEN) {
+        reject(new Error("cdp_ws_not_open"));
+        return;
+      }
       const id = Math.floor(Math.random() * 1_000_000);
       const once = (event: import("ws").WsEvent) => {
         try {
@@ -425,11 +508,17 @@ async function tileBrowserWindows(cdpHostPort: number, maxSlots: number): Promis
         }
       };
       ws.addEventListener("message", once);
-      ws.send(JSON.stringify({ id, method, params }));
+      try {
+        ws.send(JSON.stringify({ id, method, params }));
+      } catch (err) {
+        ws.removeEventListener("message", once);
+        reject(err instanceof Error ? err : new Error("cdp_send_failed"));
+        return;
+      }
       setTimeout(() => {
         ws.removeEventListener("message", once);
         reject(new Error(`cdp timeout: ${method}`));
-      }, 5000);
+      }, 5000).unref?.();
     });
 
   try {
@@ -452,7 +541,7 @@ async function tileBrowserWindows(cdpHostPort: number, maxSlots: number): Promis
   } catch {
     /* tiling failed — best-effort, session continues */
   } finally {
-    ws.close();
+    closeQuietly();
   }
 }
 
@@ -622,26 +711,68 @@ async function probeContainerProxy(
   }
 }
 
+function slotDirFor(profileDir: string, slotIndex: number): string {
+  return resolve(profileDir, `slot-${slotIndex}`);
+}
+
+function standbyKey(profileDir: string, slotIndex: number): string {
+  return `${resolve(profileDir)}#${slotIndex}`;
+}
+
+function slotDirInUse(slotDir: string): boolean {
+  const target = resolve(slotDir);
+  for (const session of registry.values()) {
+    if (session.status !== "running" && session.status !== "starting") continue;
+    if (session.slotDir && resolve(session.slotDir) === target) return true;
+  }
+  for (const standby of standbySlots.values()) {
+    if (resolve(standby.slotDir) === target) return true;
+  }
+  return false;
+}
+
+// How many noVNC windows to tile. One slot = one container = one window now;
+// tiling is best-effort and only matters for legacy multi-slot sessions.
+function slotWindowCount(session: Session): number {
+  return Math.max(1, session.slotContainers.size);
+}
+
 async function startInternal(session: Session): Promise<string> {
   const existing = registry.get(session.sessionId);
   if (existing && existing.status === "running") {
     return existing.containerName ?? ""; // idempotent, no lock churn
   }
-  // Phase B — adopt a pre-warmed idle session for the same profileDir,
-  // reusing its already-running containers instead of launching new ones.
-  const idleSessionId = idleByProfileDir.get(session.profileDir);
-  if (idleSessionId) {
-    const idle = registry.get(idleSessionId);
-    if (idle && idle.status === "idle") {
-      return await adoptIdleSession(session, idle);
+
+  const slotIndex = Number.isInteger(session.slotIndex) && session.slotIndex >= 0 ? session.slotIndex : 0;
+  session.slotIndex = slotIndex;
+  session.chromeProfileName = (session.chromeProfileName || "Default").trim() || "Default";
+  session.slotDir = slotDirFor(session.profileDir, slotIndex);
+
+  // Adopt exactly one pre-warmed standby for this slot, leaving every other
+  // slot warm for other users. Never adopt the whole pool (that was the bug
+  // that made one start consume every standby).
+  const standby = standbySlots.get(standbyKey(session.profileDir, slotIndex));
+  if (standby) {
+    try {
+      return await adoptStandbySlot(session, standby);
+    } catch {
+      standbySlots.delete(standby.key);
+      await docker("rm", "-f", standby.containerName).catch(() => {});
+      reserveFreePort(standby.port);
+      reserveFreePort(standby.cdpHostPort);
     }
-    idleByProfileDir.delete(session.profileDir);
   }
-  await acquireProfileLock(session.profileDir, session.sessionId);
+
+  try {
+    await mkdir(session.slotDir, { recursive: true });
+  } catch {
+    // best effort; docker will fail loudly if the dir can't be made
+  }
+  await acquireProfileLock(session.slotDir, session.sessionId);
   try {
     return await startInternalLocked(session);
   } catch (err) {
-    await releaseProfileLock(session.profileDir, session.sessionId);
+    await releaseProfileLock(session.slotDir, session.sessionId);
     throw err;
   }
 }
@@ -651,8 +782,12 @@ async function startInternalLocked(session: Session): Promise<string> {
   if (entry && entry.status === "running") {
     return entry.containerName ?? ""; // idempotent
   }
+  const slotIndex = session.slotIndex;
+  const slotDir = session.slotDir || slotDirFor(session.profileDir, slotIndex);
+  session.slotDir = slotDir;
+
   session.pid = process.pid; // registry owner; real work lives in the docker container
-  session.containerName = containerName(session.sessionId);
+  session.containerName = containerName(`${session.sessionId}-s${slotIndex}`);
   session.port = allocatePort();
   session.slotContainers = new Map();
   if (session.cdp) {
@@ -680,97 +815,74 @@ async function startInternalLocked(session: Session): Promise<string> {
   session.status = "starting";
   registry.set(session.sessionId, session);
 
-  // Phase A — per-slot profile isolation: each slot gets its own subdirectory
-  // under the session profile root so Chromium's SingletonLock/Cookies etc.
-  // never collide across containers. The parent profile lock (acquired in
-  // startInternal) prevents two sessions from sharing the same profile root.
-  const slotProfileDirs = new Map<number, string>();
-  for (let slot = 0; slot < session.slots; slot += 1) {
-    const slotDir = resolve(session.profileDir, `slot-${slot}`);
-    try {
-      await mkdir(slotDir, { recursive: true });
-    } catch {
-      // best effort; docker will fail loudly if the dir can't be made
-    }
-    await cleanupProfileDir(slotDir).catch(() => {});
-    slotProfileDirs.set(slot, slotDir);
-  }
-
-  // Phase 2 step 2.4 / B4 — launch one Chromium container per slot, each with
-  // its own --profile-directory. Slot 0 = 'Default' (the primary container
-  // that browser-act connects to via CDP). Slots 1..N-1 each get their own
-  // container with --profile-directory='Profile N'.
+  // One leased slot = one container. The per-slot profile dir is locked in
+  // startInternal, so two users on the same flow can run concurrently on
+  // different slots without ever sharing a Chromium user-data-dir.
+  await cleanupProfileDir(slotDir).catch(() => {});
+  const chromeProfileName = session.chromeProfileName || "Default";
   const MAX_LAUNCH_ATTEMPTS = session.proxyServerValue ? 2 : 1;
   let lastErr: unknown;
   for (let attempt = 1; attempt <= MAX_LAUNCH_ATTEMPTS; attempt++) {
     try {
-      const launched: Array<{ slot: number; name: string; port: number; cdpHostPort: number | null }> = [];
-      for (let slot = 0; slot < session.slots; slot += 1) {
-        const slotProfileDir = slotProfileDirs.get(slot) ?? session.profileDir;
-        const slotSession: Session = {
-          ...session,
-          profileDir: slotProfileDir,
-          containerName: containerName(`${session.sessionId}-s${slot}`),
-          port: allocatePort(),
-          cdpHostPort: session.cdp && slot === 0 ? allocateCdpHostPort() : null,
-          // Only slot 0 gets the CDP forwarder; additional slots are profile-only.
-          cdp: session.cdp && slot === 0,
-        };
-        const id = await docker(...buildPlaywrightVncArgs(slotSession));
-        if (!id) {
-          throw new Error(`docker did not return a container id for slot ${slot}`);
-        }
-        const slotContainerName = slotSession.containerName;
-        if (!slotContainerName) throw new Error(`slot ${slot} has no container name`);
-        const slotPort = slotSession.port;
-        if (!slotPort) throw new Error(`slot ${slot} has no port`);
-        if (!(await waitRunning(slotContainerName))) {
-          throw new Error(`slot ${slot} container never reached running state`);
-        }
-        if (!(await waitPortReady(slotPort, 20_000))) {
-          throw new Error(`slot ${slot} noVNC stream server never became reachable`);
-        }
-        launched.push({ slot, name: slotContainerName, port: slotPort, cdpHostPort: slotSession.cdpHostPort });
+      const slotSession: Session = {
+        ...session,
+        profileDir: slotDir,
+        slotDir,
+        slots: 1,
+        chromeProfileName,
+        chromeProfileNames: [chromeProfileName],
+        containerName: containerName(`${session.sessionId}-s${slotIndex}`),
+        port: allocatePort(),
+        cdpHostPort: session.cdp ? allocateCdpHostPort() : null,
+      };
+      const name = slotSession.containerName;
+      const port = slotSession.port;
+      if (!name || !port) throw new Error(`slot ${slotIndex} has no container name or port`);
+      protectedContainers.add(name);
+      const id = await docker(...buildPlaywrightVncArgs(slotSession));
+      if (!id) throw new Error(`docker did not return a container id for slot ${slotIndex}`);
+      if (!(await waitRunning(name))) {
+        throw new Error(`slot ${slotIndex} container never reached running state`);
       }
-
-      // Record all slot containers on the session.
-      session.slotContainers = new Map(launched.map((l) => [l.slot, { name: l.name, port: l.port, cdpHostPort: l.cdpHostPort }]));
-      // Primary fields mirror slot 0.
-      const s0 = launched[0];
-      session.containerName = s0.name;
-      session.port = s0.port;
-      session.cdpHostPort = s0.cdpHostPort;
-
-      // CDP forwarder + tiling on slot 0 only.
+      if (!(await waitPortReady(port, 20_000))) {
+        throw new Error(`slot ${slotIndex} noVNC stream server never became reachable`);
+      }
+      session.slotContainers = new Map([[slotIndex, { name, port, cdpHostPort: slotSession.cdpHostPort }]]);
+      session.containerName = name;
+      session.port = port;
+      session.cdpHostPort = slotSession.cdpHostPort;
       if (session.cdp && session.cdpHostPort) {
         await docker(
           "exec",
           "-d",
-          session.containerName!,
+          name,
           CONTAINER_SWFWD_PATH,
           "-listen",
           `0.0.0.0:${CONTAINER_CDP_PORT}`,
           "-target",
           `127.0.0.1:${CONTAINER_DEVTOOLS_PORT}`,
         );
-        if (!(await waitPortReady(session.cdpHostPort!, 15_000))) {
+        if (!(await waitPortReady(session.cdpHostPort, 15_000))) {
           throw new Error("swfwd CDP forwarder never became reachable on its published port");
         }
-        // Phase 2 step 2.5 — best-effort CDP tiling of page windows (2×2 @ 640×360).
-        // Does not fail session startup if tiling fails.
-        await tileBrowserWindows(session.cdpHostPort!, session.slots).catch(() => {});
+        // Best-effort CDP tiling of page windows (2×2 @ 640×360).
+        await tileBrowserWindows(session.cdpHostPort, slotWindowCount(session)).catch(() => {});
       }
-      session.proxyReachable = await probeContainerProxy(session.containerName!, session.proxyServerValue);
+      session.proxyReachable = await probeContainerProxy(name, session.proxyServerValue);
       session.status = "running";
       registry.set(session.sessionId, session);
-      return s0.name;
+      protectedContainers.delete(name);
+      return name;
     } catch (e) {
       lastErr = e;
       // best-effort cleanup so a failed attempt never leaves orphaned containers
+      if (session.containerName) {
+        await docker("rm", "-f", session.containerName).catch(() => {});
+        protectedContainers.delete(session.containerName);
+      }
       for (const slot of session.slotContainers.values()) {
         await docker("rm", "-f", slot.name).catch(() => {});
       }
-      await docker("rm", "-f", session.containerName).catch(() => {});
     }
   }
   session.status = "stopped";
@@ -780,79 +892,189 @@ async function startInternalLocked(session: Session): Promise<string> {
   throw lastErr instanceof Error ? lastErr : new Error(String(lastErr));
 }
 
-// Phase B — adopt a pre-warmed idle session's containers for a real session.
-// The containers are already running with isolated per-slot profiles. We
-// reassign them to the new session, start the CDP forwarder on slot 0, and
-// mark the session running. The profile lock is already held by the idle
-// session (same profileDir), so we do not re-acquire it.
-async function adoptIdleSession(session: Session, idle: Session): Promise<string> {
-  const slot0 = idle.slotContainers.get(0);
-  if (!slot0) throw new Error("idle session has no slot 0 container");
+// Adopt exactly one pre-warmed standby container for a real session. The
+// standby was launched with CDP already published and swfwd already running,
+// so adoption is a registry rename + profile lock, not a launch.
+async function adoptStandbySlot(session: Session, standby: StandbySlot): Promise<string> {
+  if (!(await waitRunning(standby.containerName))) {
+    throw new Error("standby_container_not_running");
+  }
+  await acquireProfileLock(standby.slotDir, session.sessionId);
+  try {
+    session.slotIndex = standby.slotIndex;
+    session.chromeProfileName = standby.chromeProfileName;
+    session.slotDir = standby.slotDir;
+    session.containerName = standby.containerName;
+    session.port = standby.port;
+    session.cdpHostPort = standby.cdpHostPort;
+    session.slotContainers = new Map([
+      [standby.slotIndex, { name: standby.containerName, port: standby.port, cdpHostPort: standby.cdpHostPort }],
+    ]);
+    session.pid = process.pid;
+    session.status = "running";
+    session.startedAt = Date.now();
+    registry.set(session.sessionId, session);
+    standbySlots.delete(standby.key);
 
-  session.slotContainers = new Map(idle.slotContainers);
-  session.containerName = slot0.name;
-  session.port = slot0.port;
-  session.status = "starting";
-  registry.set(session.sessionId, session);
+    if (session.cdp && session.cdpHostPort) {
+      // The forwarder usually survived from prewarm; restart it only if the
+      // published port stopped answering.
+      if (!(await waitPortReady(session.cdpHostPort, 1_500))) {
+        await docker(
+          "exec",
+          "-d",
+          standby.containerName,
+          CONTAINER_SWFWD_PATH,
+          "-listen",
+          `0.0.0.0:${CONTAINER_CDP_PORT}`,
+          "-target",
+          `127.0.0.1:${CONTAINER_DEVTOOLS_PORT}`,
+        );
+        if (!(await waitPortReady(session.cdpHostPort, 15_000))) {
+          throw new Error("swfwd CDP forwarder never became reachable on its published port");
+        }
+      }
+      await tileBrowserWindows(session.cdpHostPort, slotWindowCount(session)).catch(() => {});
+    }
+    session.proxyReachable = await probeContainerProxy(standby.containerName, session.proxyServerValue);
+    return standby.containerName;
+  } catch (err) {
+    await releaseProfileLock(standby.slotDir, session.sessionId);
+    throw err;
+  }
+}
 
-  // Start CDP forwarder on slot 0 (was not running in idle state).
-  if (session.cdp) {
-    session.cdpHostPort = allocateCdpHostPort();
+// Stop standby containers for a profileDir beyond `keepStanding`, lowest slot
+// indices retained. Called after demand drops so the pool resolves back to the
+// standing count.
+async function scaleDownIdleSessions(profileDir: string, keepStanding: number = 3): Promise<{ stopped: number }> {
+  const base = resolve(profileDir);
+  const mine = [...standbySlots.values()]
+    .filter((s) => resolve(s.profileDir) === base)
+    .sort((a, b) => a.slotIndex - b.slotIndex);
+  let stopped = 0;
+  for (const standby of mine.slice(keepStanding)) {
+    await docker("rm", "-f", standby.containerName).catch(() => {});
+    standbySlots.delete(standby.key);
+    reserveFreePort(standby.port);
+    reserveFreePort(standby.cdpHostPort);
+    stopped += 1;
+  }
+  return { stopped };
+}
+
+// Launch one CDP-ready standby container for a specific slot. Idempotent per
+// (profileDir, slot): concurrent prewarm calls and a start that is already
+// using the slot are both no-ops. Standbys are never registered as sessions;
+// they live in standbySlots until a real start adopts exactly one.
+async function launchStandbySlot(opts: {
+  prewarmSessionId: string;
+  profileDir: string;
+  slotIndex: number;
+  chromeProfileName: string;
+  proxyServerValue: string;
+}): Promise<StandbySlot | null> {
+  const profileDir = resolve(opts.profileDir);
+  const { slotIndex, chromeProfileName } = opts;
+  const slotDir = slotDirFor(profileDir, slotIndex);
+  const key = standbyKey(profileDir, slotIndex);
+  const already = standbySlots.get(key);
+  if (already) {
+    if (await waitRunning(already.containerName)) return already;
+    // Standby died (OOM/kill) — drop it and replace rather than leaving a
+    // permanently "warm" slot that fails the next adoption.
+    standbySlots.delete(key);
+    await docker("rm", "-f", already.containerName).catch(() => {});
+    reserveFreePort(already.port);
+    reserveFreePort(already.cdpHostPort);
+  }
+  if (launchingKeys.has(key)) return null;
+  if (slotDirInUse(slotDir)) return null;
+
+  launchingKeys.add(key);
+  let name: string | null = null;
+  let port: number | null = null;
+  let cdpHostPort: number | null = null;
+  try {
+    await mkdir(slotDir, { recursive: true }).catch(() => {});
+    await cleanupProfileDir(slotDir).catch(() => {});
+    name = containerName(`${opts.prewarmSessionId}-s${slotIndex}`);
+    protectedContainers.add(name);
+    port = allocatePort();
+    cdpHostPort = allocateCdpHostPort();
+    const standbySession: Session = {
+      sessionId: `${opts.prewarmSessionId}-s${slotIndex}`,
+      userId: "prewarm",
+      profileDir: slotDir,
+      proxyServerValue: opts.proxyServerValue,
+      cdp: true,
+      cloneMode: false,
+      pinnedRoot: null,
+      pinnedBrowserPath: null,
+      pinnedContainerRoot: null,
+      pinnedHostBinaryPath: null,
+      pinnedBrowserVersion: null,
+      pinnedDownloaded: false,
+      restoreLastSession: false,
+      userAgent: null,
+      lang: null,
+      slots: 1,
+      chromeProfileNames: [chromeProfileName],
+      slotIndex,
+      chromeProfileName,
+      slotDir,
+      cdpHostPort,
+      proxyReachable: null,
+      pid: null,
+      containerName: name,
+      port,
+      slotContainers: new Map(),
+      status: "idle",
+      startedAt: Date.now(),
+    };
+    const id = await docker(...buildPlaywrightVncArgs(standbySession));
+    if (!id) throw new Error(`docker did not return a container id for standby slot ${slotIndex}`);
+    if (!(await waitRunning(name))) {
+      throw new Error(`standby slot ${slotIndex} container never reached running state`);
+    }
+    if (!(await waitPortReady(port, 20_000))) {
+      throw new Error(`standby slot ${slotIndex} stream server never became reachable`);
+    }
     await docker(
       "exec",
       "-d",
-      session.containerName!,
+      name,
       CONTAINER_SWFWD_PATH,
       "-listen",
       `0.0.0.0:${CONTAINER_CDP_PORT}`,
       "-target",
       `127.0.0.1:${CONTAINER_DEVTOOLS_PORT}`,
     );
-    if (!(await waitPortReady(session.cdpHostPort!, 15_000))) {
-      throw new Error("swfwd CDP forwarder never became reachable on its published port");
+    if (!(await waitPortReady(cdpHostPort, 15_000))) {
+      throw new Error(`standby slot ${slotIndex} CDP forwarder never became reachable`);
     }
-    await tileBrowserWindows(session.cdpHostPort!, session.slots).catch(() => {});
+    const standby: StandbySlot = {
+      key,
+      prewarmSessionId: opts.prewarmSessionId,
+      profileDir,
+      slotDir,
+      slotIndex,
+      chromeProfileName,
+      containerName: name,
+      port,
+      cdpHostPort,
+    };
+    standbySlots.set(key, standby);
+    return standby;
+  } catch (err) {
+    if (name) await docker("rm", "-f", name).catch(() => {});
+    reserveFreePort(port);
+    reserveFreePort(cdpHostPort);
+    throw err;
+  } finally {
+    if (name) protectedContainers.delete(name);
+    launchingKeys.delete(key);
   }
-  session.proxyReachable = await probeContainerProxy(session.containerName!, session.proxyServerValue);
-  session.status = "running";
-  registry.set(session.sessionId, session);
-
-  // Remove the idle entry — its containers are now adopted.
-  idleByProfileDir.delete(session.profileDir);
-  registry.delete(idle.sessionId);
-  return slot0.name;
-}
-
-// Phase D — dynamic scaling: stop idle pre-warmed containers beyond the
-// standing 3 for a profileDir. Called when demand drops so the pool resolves
-// back to the standing 3 always-on containers. Only stops sessions with
-// status "idle" (pre-warmed, never adopted by a real session).
-async function scaleDownIdleSessions(profileDir: string, keepStanding: number = 3): Promise<{ stopped: number }> {
-  const idleSessionId = idleByProfileDir.get(profileDir);
-  if (!idleSessionId) return { stopped: 0 };
-  const idle = registry.get(idleSessionId);
-  if (!idle || idle.status !== "idle") return { stopped: 0 };
-
-  // Sort slot containers by slot index — keep the first `keepStanding`, stop
-  // the rest. Slot containers are a Map; convert to sorted array.
-  const slots = [...idle.slotContainers.entries()].sort(([a], [b]) => a - b);
-  const toStop = slots.slice(keepStanding);
-  let stopped = 0;
-
-  for (const [slot, info] of toStop) {
-    try {
-      await docker("rm", "-f", info.name).catch(() => {});
-      stopped += 1;
-    } catch {
-      /* best effort — container may already be gone */
-    }
-    idle.slotContainers.delete(slot);
-  }
-
-  if (stopped > 0) {
-    registry.set(idleSessionId, idle);
-  }
-  return { stopped };
 }
 
 async function stopInternal(sessionId: string, force: boolean): Promise<void> {
@@ -894,6 +1116,8 @@ async function stopInternal(sessionId: string, force: boolean): Promise<void> {
   // Stop all slot containers, not just slot 0.
   for (const slot of entry.slotContainers.values()) {
     await docker("rm", "-f", slot.name).catch(() => {});
+    reserveFreePort(slot.port);
+    reserveFreePort(slot.cdpHostPort);
   }
   if (entry.containerName) {
     await docker("rm", "-f", entry.containerName).catch(() => {});
@@ -903,10 +1127,15 @@ async function stopInternal(sessionId: string, force: boolean): Promise<void> {
   // container out from under this process without ever calling stopInternal,
   // which is exactly why startInternal ALSO cleans up defensively; this call
   // covers the normal stop path so a clean stop never leaves stale locks.
-  await cleanupProfileDir(entry.profileDir);
-  await releaseProfileLock(entry.profileDir, entry.sessionId);
+  const stopDir = entry.slotDir || entry.profileDir;
+  await cleanupProfileDir(stopDir);
+  await releaseProfileLock(stopDir, entry.sessionId);
+  reserveFreePort(entry.port);
+  reserveFreePort(entry.cdpHostPort);
   entry.pid = null;
   entry.containerName = null;
+  entry.port = null;
+  entry.cdpHostPort = null;
   entry.slotContainers = new Map();
   entry.status = "stopped";
   if (force) {
@@ -977,9 +1206,15 @@ const BROWSER_PATH_RE = /^\/browser\/([a-z0-9]+)\//i;
 function sessionPortForProxyPath(url: string): number | null {
   const m = BROWSER_PATH_RE.exec(url);
   if (!m) return null;
-  const session = registry.get(m[1]);
-  if (!session || session.status !== "running" || !session.port) return null;
-  return session.port;
+  const id = m[1];
+  const session = registry.get(id);
+  if (session && session.status === "running" && session.port) return session.port;
+  // Standby windows are not registry sessions, but they are real containers
+  // and their pre-warm URL should stream until a job adopts/consumes them.
+  for (const standby of standbySlots.values()) {
+    if (`${standby.prewarmSessionId}-s${standby.slotIndex}` === id) return standby.port;
+  }
+  return null;
 }
 
 // Neko serves its own web app rooted at "/" — it has no idea it's being
@@ -1023,7 +1258,17 @@ const server = createServer(async (req, res) => {
   if (url.startsWith("/browser/")) {
     const port = sessionPortForProxyPath(url);
     if (port === null) {
-      json(res, 404, { error: "Session not found or not running" });
+      // A live session can outlive this process (registry is in-memory) or end
+      // normally. Either way the iframe must show "ended", not JSON, or the
+      // noVNC client spins forever on a 404 body that is not a stream.
+      res.writeHead(404, { "content-type": "text/html; charset=utf-8" });
+      res.end(
+        "<!doctype html><meta charset=utf-8><title>Session ended</title>" +
+          "<body style=\"margin:0;display:grid;place-items:center;height:100vh;background:#0b0f14;color:#e6edf3;font:14px system-ui,sans-serif\">" +
+          "<div style=\"text-align:center\"><div style=\"font-size:36px;margin-bottom:8px\">&#9209;</div>" +
+          "<div>This live session has ended.</div>" +
+          "<div style=\"opacity:.6;margin-top:6px\">Start a new run to open a fresh browser window.</div></div></body>",
+      );
       return;
     }
     req.url = stripBrowserPrefix(req.url ?? "/");
@@ -1189,6 +1434,12 @@ const server = createServer(async (req, res) => {
         const lang = typeof body.lang === "string" ? body.lang.slice(0, 64).trim() : "";
         const slots = numSlots(body);
         const chromeProfileNames = chromeProfileNamesFromBody(body, slots);
+        const slotIndexRaw = Number(body.slotIndex ?? 0);
+        const slotIndex = Number.isInteger(slotIndexRaw) && slotIndexRaw >= 0 && slotIndexRaw <= 63 ? slotIndexRaw : 0;
+        const chromeProfileName =
+          typeof body.chromeProfileName === "string" && body.chromeProfileName.trim() !== ""
+            ? body.chromeProfileName.trim()
+            : chromeProfileNames[slotIndex] ?? (slotIndex === 0 ? "Default" : `Profile ${slotIndex}`);
         if (!userId || !profileDir) {
           json(res, 400, { error: "userId and profileDir are required" });
           return;
@@ -1244,6 +1495,9 @@ const server = createServer(async (req, res) => {
           lang: lang || null,
           slots,
           chromeProfileNames,
+          slotIndex,
+          chromeProfileName,
+          slotDir: slotDirFor(resolve(profileDir), slotIndex),
           cdpHostPort: null,
           proxyReachable: null,
           pid: null,
@@ -1274,114 +1528,53 @@ const server = createServer(async (req, res) => {
         return;
       }
       if (url === "/sessions/prewarm") {
-        // Phase B — pre-warm N containers for a profileDir, kept idle until a
-        // real session adopts them. Returns per-slot ports for the frontend to
-        // iframe noVNC streams immediately.
+        // Phase B — keep N CDP-ready standby containers warm for a profileDir,
+        // one per requested slot. Each is launched with its CDP port published
+        // and swfwd already forwarding, so a real start adopts one instantly.
+        // The caller passes the free slot indices (from flow_browser_slots), so
+        // standbys always fill slots that are not currently in use.
         const prewarmSessionId = String(body.sessionId ?? "");
         const prewarmProfileDir = String(body.profileDir ?? "");
-        const prewarmSlots = numSlots(body);
         const prewarmProxy = String(body.proxyServerValue ?? "");
+        const requestedSlots = numSlots(body);
+        const rawIndices = Array.isArray(body.slotIndices) ? body.slotIndices.map(Number) : [];
+        const indices = (rawIndices.length > 0 ? rawIndices : Array.from({ length: requestedSlots }, (_, i) => i))
+          .filter((n): n is number => Number.isInteger(n) && n >= 0 && n <= 63);
+        const names = chromeProfileNamesFromBody(body, indices.length);
         if (!prewarmSessionId || !prewarmProfileDir) {
           json(res, 400, { error: "sessionId and profileDir are required" });
           return;
         }
-        // Idempotent: already pre-warmed for this profileDir.
-        if (idleByProfileDir.has(prewarmProfileDir)) {
-          const idle = registry.get(idleByProfileDir.get(prewarmProfileDir)!);
-          json(res, 200, {
-            ok: true,
-            already: true,
-            slots: [...(idle?.slotContainers ?? new Map()).entries()].map(
-              ([slot, info]) => ({ slot, port: info.port }),
-            ),
-          });
-          return;
-        }
-        await acquireProfileLock(prewarmProfileDir, prewarmSessionId);
-        try {
-          const slotProfileDirs = new Map<number, string>();
-          for (let slot = 0; slot < prewarmSlots; slot += 1) {
-            const slotDir = resolve(prewarmProfileDir, `slot-${slot}`);
+        const resolvedDir = resolve(prewarmProfileDir);
+        await mkdir(resolvedDir, { recursive: true }).catch(() => {});
+        await Promise.all(
+          indices.map(async (slot, i) => {
             try {
-              await mkdir(slotDir, { recursive: true });
+              await launchStandbySlot({
+                prewarmSessionId,
+                profileDir: resolvedDir,
+                slotIndex: slot,
+                chromeProfileName: names[i] ?? (slot === 0 ? "Default" : `Profile ${slot}`),
+                proxyServerValue: prewarmProxy,
+              });
             } catch {
-              /* best effort */
+              // A single failed standby must not fail the whole prewarm call;
+              // the next prewarm (or a cold start) retries that slot.
             }
-            await cleanupProfileDir(slotDir).catch(() => {});
-            slotProfileDirs.set(slot, slotDir);
-          }
-          const launched: Array<{ slot: number; name: string; port: number }> = [];
-          for (let slot = 0; slot < prewarmSlots; slot += 1) {
-            const slotProfileDir = slotProfileDirs.get(slot) ?? prewarmProfileDir;
-            const port = allocatePort();
-            const name = containerName(`${prewarmSessionId}-s${slot}`);
-            const profileName = slot === 0 ? "Default" : `Profile ${slot}`;
-            const id = await docker(
-              "run",
-              "-d",
-              "--rm",
-              "--name",
-              name,
-              "-p",
-              `${port}:6080`,
-              "-v",
-              `${slotProfileDir}:/home/user/chrome-profile`,
-              "-e",
-              "CHROME_PROFILE_DIR=/home/user/chrome-profile",
-              "-e",
-              `CHROME_FLAGS=--no-sandbox --disable-dev-shm-usage --disable-blink-features=AutomationControlled --disable-gpu --disable-software-rasterizer --disable-features=IsolateOrigins,site-per-process --window-size=1280,720 --profile-directory=${profileName} --hide-crash-restore-bubble --test-type`,
-              PLAYWRIGHT_VNC_IMAGE,
-            );
-            if (!id) {
-              throw new Error(`docker did not return a container id for slot ${slot}`);
-            }
-            if (!(await waitRunning(name))) {
-              throw new Error(`slot ${slot} container never reached running state`);
-            }
-            if (!(await waitPortReady(port, 20_000))) {
-              throw new Error(`slot ${slot} stream server never became reachable`);
-            }
-            launched.push({ slot, name, port });
-          }
-          const idleSession: Session = {
-            sessionId: prewarmSessionId,
-            userId: "prewarm",
-            profileDir: resolve(prewarmProfileDir),
-            proxyServerValue: prewarmProxy,
-            cdp: false,
-            cloneMode: false,
-            pinnedRoot: null,
-            pinnedBrowserPath: null,
-            pinnedContainerRoot: null,
-            pinnedHostBinaryPath: null,
-            pinnedBrowserVersion: null,
-            pinnedDownloaded: false,
-            restoreLastSession: false,
-            userAgent: null,
-            lang: null,
-            slots: prewarmSlots,
-            chromeProfileNames: [],
-            cdpHostPort: null,
-            proxyReachable: null,
-            pid: process.pid,
-            containerName: null,
-            port: null,
-            slotContainers: new Map(
-              launched.map((l) => [l.slot, { name: l.name, port: l.port, cdpHostPort: null }]),
-            ),
-            status: "idle",
-            startedAt: Date.now(),
-          };
-          registry.set(prewarmSessionId, idleSession);
-          idleByProfileDir.set(prewarmProfileDir, prewarmSessionId);
-          json(res, 200, {
-            ok: true,
-            slots: launched.map((l) => ({ slot: l.slot, port: l.port })),
-          });
-        } catch (e) {
-          await releaseProfileLock(prewarmProfileDir, prewarmSessionId).catch(() => {});
-          json(res, 500, { error: e instanceof Error ? e.message : "prewarm failed" });
-        }
+          }),
+        );
+        const ready = [...standbySlots.values()]
+          .filter((s) => resolve(s.profileDir) === resolvedDir)
+          .sort((a, b) => a.slotIndex - b.slotIndex);
+        json(res, 200, {
+          ok: true,
+          slots: ready.map((s) => ({ slot: s.slotIndex, port: s.port, cdpPort: s.cdpHostPort })),
+        });
+        return;
+      }
+      if (url === "/sessions/reap") {
+        const removed = await reapOrphanContainers();
+        json(res, 200, { ok: true, removed });
         return;
       }
       if (url === "/sessions/scale-down") {
@@ -1452,9 +1645,56 @@ server.on("upgrade", (req, socket, head) => {
   browserProxy.ws(req, socket, head, { target: `http://127.0.0.1:${port}` });
 });
 
+// Remove `spaceworker-browser-*` containers that this process does not know
+// about. After a crash/restart the in-memory registry is empty, but the Docker
+// daemon still has every container it launched running — holding ports and
+// profile dirs. Reaping them on startup (and periodically) is what prevents
+// the 11-hour orphans + `port is already allocated` + profile-lock collisions.
+async function listRunningBrowserContainers(): Promise<string[]> {
+  try {
+    const out = await docker(
+      "ps",
+      "--format",
+      "{{.Names}}",
+      "--filter",
+      "name=spaceworker-browser-",
+    );
+    return out
+      .split("\n")
+      .map((n) => n.trim())
+      .filter((n) => n.startsWith("spaceworker-browser-"));
+  } catch {
+    return [];
+  }
+}
+
+async function reapOrphanContainers(): Promise<number> {
+  const names = await listRunningBrowserContainers();
+  if (names.length === 0) return 0;
+  const active = new Set<string>(protectedContainers);
+  for (const session of registry.values()) {
+    if (session.containerName) active.add(session.containerName);
+    for (const info of session.slotContainers.values()) active.add(info.name);
+  }
+  for (const standby of standbySlots.values()) active.add(standby.containerName);
+  let removed = 0;
+  for (const name of names) {
+    if (active.has(name)) continue;
+    await docker("rm", "-f", name).catch(() => {});
+    removed += 1;
+  }
+  if (removed > 0) {
+    // eslint-disable-next-line no-console
+    console.log(`reaped ${removed} orphan browser container(s)`);
+  }
+  return removed;
+}
+
 server.listen(PORT, HOST, () => {
   // eslint-disable-next-line no-console
   console.log(`browser subsystem listening on ${HOST}:${PORT}`);
+  void reapOrphanContainers().catch(() => {});
+  setInterval(() => void reapOrphanContainers().catch(() => {}), 60_000).unref();
 });
 
 // `docker run -d --rm` detaches containers into the Docker daemon's own
@@ -1469,15 +1709,22 @@ server.listen(PORT, HOST, () => {
 // needs to actually free the memory, not just block new sessions.
 async function shutdown(signal: string): Promise<void> {
   // eslint-disable-next-line no-console
-  console.log(`${signal} received — tearing down ${registry.size} tracked container(s)`);
+  const containerNames = new Set<string>();
+  for (const session of registry.values()) {
+    if (session.containerName) containerNames.add(session.containerName);
+    for (const info of session.slotContainers.values()) containerNames.add(info.name);
+  }
+  for (const standby of standbySlots.values()) containerNames.add(standby.containerName);
+  // eslint-disable-next-line no-console
+  console.log(`${signal} received — tearing down ${containerNames.size} tracked container(s)`);
   await egressIngress?.close().catch(() => {});
   await Promise.all(
-    Array.from(registry.values())
-      .filter((s) => s.containerName)
-      .map((s) => docker("rm", "-f", s.containerName!).catch(() => {}))
+    [...containerNames].map((name) => docker("rm", "-f", name).catch(() => {})),
   );
   await Promise.all(
-    Array.from(registry.values()).map((s) => releaseProfileLock(s.profileDir, s.sessionId).catch(() => {}))
+    Array.from(registry.values()).map((s) =>
+      releaseProfileLock(s.slotDir || s.profileDir, s.sessionId).catch(() => {}),
+    ),
   );
   process.exit(0);
 }

@@ -33,6 +33,8 @@ interface ActSession {
   slots: Map<number, Page>;
   /** Target ID → slot index, from raw CDP Target.getTargets fallback. */
   targetToSlot: Map<string, number>;
+  /** The leased slot this session owns (one slot = one container). */
+  slotIndex: number;
   cdpPort: number;
 }
 
@@ -107,9 +109,11 @@ async function startSession(body: Record<string, unknown>): Promise<Record<strin
   const profileDir = str(body, "profileDir");
   const proxyServerValue = optionalStr(body, "proxyServerValue");
   const slots = num(body, "slots", 1, 1, 8);
+  const slotIndex = num(body, "slotIndex", 0, 0, 63);
   const chromeProfileNames = Array.isArray(body.chromeProfileNames)
     ? (body.chromeProfileNames as unknown[]).map(String)
     : [];
+  const chromeProfileName = optionalStr(body, "chromeProfileName") || chromeProfileNames[slotIndex] || (slotIndex === 0 ? "Default" : `Profile ${slotIndex}`);
 
   const existing = sessions.get(sessionId);
   if (existing) {
@@ -122,7 +126,17 @@ async function startSession(body: Record<string, unknown>): Promise<Record<strin
   const res = await fetch(`${BROWSER_SERVER_URL}/sessions/start`, {
     method: "POST",
     headers: { "content-type": "application/json", authorization: `Bearer ${BROWSER_SERVER_TOKEN}` },
-    body: JSON.stringify({ sessionId, userId, profileDir, proxyServerValue, cdp: true, slots, chromeProfileNames }),
+    body: JSON.stringify({
+      sessionId,
+      userId,
+      profileDir,
+      proxyServerValue,
+      cdp: true,
+      slots,
+      chromeProfileNames,
+      slotIndex,
+      chromeProfileName,
+    }),
     signal: AbortSignal.timeout(120_000),
   });
   const data = (await res.json().catch(() => ({}))) as Record<string, unknown>;
@@ -167,13 +181,20 @@ async function startSession(body: Record<string, unknown>): Promise<Record<strin
   // mapping above is the primary mechanism. This fallback is intentionally
   // omitted for now — it can be added via page.evaluate() + CDP if needed.
 
-  // Ensure at least slot 0 has a page.
+  // Ensure the leased slot has a page (one container = one page now).
   if (slotsMap.size === 0 && pages.length > 0) {
-    slotsMap.set(0, pages[0]);
+    slotsMap.set(slotIndex, pages[0]);
   }
-
-  const page = pages[0] ?? (await context.newPage());
-  sessions.set(sessionId, { sessionId, browser, context, slots: slotsMap, targetToSlot, cdpPort });
+  const page = slotsMap.get(slotIndex) ?? pages[0] ?? (await context.newPage());
+  sessions.set(sessionId, {
+    sessionId,
+    browser,
+    context,
+    slots: slotsMap,
+    targetToSlot,
+    slotIndex,
+    cdpPort,
+  });
   return { ok: true, cdpPort, url: page.url() };
 }
 
@@ -465,7 +486,7 @@ async function perform(body: Record<string, unknown>): Promise<Record<string, un
   }
 
   const current = session(body);
-  const slotIndex = num(body, "slotIndex", 0, 0, 7);
+  const slotIndex = num(body, "slotIndex", current.slotIndex, 0, 63);
   const page = pageFor(current, slotIndex);
 
   switch (action) {
