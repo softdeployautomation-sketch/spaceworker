@@ -1201,7 +1201,10 @@ browserProxy.on("error", (err, _req, res) => {
   }
 });
 
-const BROWSER_PATH_RE = /^\/browser\/([a-z0-9]+)\//i;
+// Standby slots are addressed as `<prewarmSessionId>-s<slot>` (e.g.
+// `sbacme-s2`), so the captured id must allow hyphens; real sessions are
+// still alphanumeric and match unchanged.
+const BROWSER_PATH_RE = /^\/browser\/([a-z0-9][a-z0-9-]*)\//i;
 
 function sessionPortForProxyPath(url: string): number | null {
   const m = BROWSER_PATH_RE.exec(url);
@@ -1380,6 +1383,14 @@ const server = createServer(async (req, res) => {
   }
   if (req.method === "POST") {
     const body = await readBody(req);
+    // Reap is pool-wide, not session-scoped: it must be answered BEFORE the
+    // generic sessionId gate below, or an empty body is rejected as an
+    // invalid session and orphan cleanup silently never runs.
+    if (url === "/sessions/reap") {
+      const removed = await reapOrphanContainers();
+      json(res, 200, { ok: true, removed });
+      return;
+    }
     const sessionId = String(body.sessionId ?? "");
     if (!/^[a-z0-9]+$/i.test(sessionId)) {
       json(res, 400, { error: "Invalid sessionId" });
@@ -1570,11 +1581,6 @@ const server = createServer(async (req, res) => {
           ok: true,
           slots: ready.map((s) => ({ slot: s.slotIndex, port: s.port, cdpPort: s.cdpHostPort })),
         });
-        return;
-      }
-      if (url === "/sessions/reap") {
-        const removed = await reapOrphanContainers();
-        json(res, 200, { ok: true, removed });
         return;
       }
       if (url === "/sessions/scale-down") {
