@@ -249,6 +249,7 @@ export async function POST(req: Request) {
     const profileKey = typeof body.profileKey === "string" ? body.profileKey : "";
     const slots = typeof body.slots === "number" ? body.slots : Number(body.slots ?? 3);
     const proxyServerValue = typeof body.proxyServerValue === "string" ? body.proxyServerValue : "";
+    const startUrl = typeof body.startUrl === "string" ? body.startUrl : "";
     // Free slot indices + their Chromium profile names, chosen by the caller
     // from flow_browser_slots. Without these, standbys can collide with slots
     // that are currently in use.
@@ -280,6 +281,7 @@ export async function POST(req: Request) {
           proxyServerValue,
           slotIndices,
           chromeProfileNames,
+          startUrl,
         }),
         signal: AbortSignal.timeout(120_000),
       });

@@ -428,6 +428,13 @@ async function choosePasswordLogin(page: Page, labels: string[]): Promise<Record
       }
     }
   }
+  // If Google rejected the email itself there is no password step to find.
+  // Distinguish that from a genuine "no password option" layout change so the
+  // operator sees "account not found" instead of a misleading solver error.
+  const pageText = (await page.textContent("body").catch(() => "")) ?? "";
+  if (/couldn'?t find (this|your) (google )?account/i.test(pageText) || /enter a valid email/i.test(pageText)) {
+    return { ok: false, error: "account_not_found" };
+  }
   return { ok: false, error: clicked.length > 0 ? "password_option_not_found" : "password_option_missing", clicked };
 }
 

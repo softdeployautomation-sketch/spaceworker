@@ -227,6 +227,8 @@ interface StandbySlot {
   containerName: string;
   port: number;
   cdpHostPort: number;
+  /** Page URL the standby was last pointed at, to avoid reloading on re-prewarm. */
+  startUrl?: string;
 }
 const standbySlots = new Map<string, StandbySlot>();
 // Slot keys currently being launched, so concurrent prewarm calls don't race
@@ -963,6 +965,76 @@ async function scaleDownIdleSessions(profileDir: string, keepStanding: number = 
   return { stopped };
 }
 
+// Navigate a standby page to a start URL over CDP. A freshly launched Chrome
+// serves about:blank; the visitor should see the flow's target page (e.g. the
+// Gmail sign-in screen) while the standby is waiting, not a blank tab.
+// Best-effort: navigation failure leaves the standby usable for adoption.
+async function cdpNavigate(cdpHostPort: number, url: string): Promise<void> {
+  let target: { webSocketDebuggerUrl?: string } | null = null;
+  for (let attempt = 0; attempt < 40 && target === null; attempt += 1) {
+    target = await new Promise<{ webSocketDebuggerUrl?: string } | null>((resolve) => {
+      const req = httpGet(
+        { host: "127.0.0.1", port: cdpHostPort, path: "/json/list", timeout: 2000 },
+        (res) => {
+          let data = "";
+          res.on("data", (chunk) => (data += chunk));
+          res.on("end", () => {
+            try {
+              const list = JSON.parse(data) as Array<{ type?: string; webSocketDebuggerUrl?: string }>;
+              resolve(list.find((p) => p.type === "page" && p.webSocketDebuggerUrl) ?? null);
+            } catch {
+              resolve(null);
+            }
+          });
+          res.on("error", () => resolve(null));
+        },
+      );
+      req.on("error", () => resolve(null));
+      req.on("timeout", () => {
+        req.destroy();
+        resolve(null);
+      });
+    });
+    if (target === null) await new Promise((r) => setTimeout(r, 250));
+  }
+  const wsUrl = target?.webSocketDebuggerUrl;
+  if (!wsUrl) throw new Error("cdp_page_unavailable");
+  await new Promise<void>((resolve, reject) => {
+    const ws = new WebSocket(wsUrl);
+    const timer = setTimeout(() => {
+      try {
+        ws.close();
+      } catch {
+        /* already closed */
+      }
+      reject(new Error("cdp_navigate_timeout"));
+    }, 20_000);
+    ws.addEventListener("open", () => {
+      ws.send(JSON.stringify({ id: 1, method: "Page.navigate", params: { url } }));
+    });
+    ws.addEventListener("message", (event: import("ws").WsEvent) => {
+      try {
+        const msg = JSON.parse(event.data) as { id?: number; error?: { message?: string } };
+        if (msg.id !== 1) return;
+        clearTimeout(timer);
+        try {
+          ws.close();
+        } catch {
+          /* already closed */
+        }
+        if (msg.error) reject(new Error(msg.error.message ?? "cdp_navigate_failed"));
+        else resolve();
+      } catch {
+        /* ignore non-JSON frames */
+      }
+    });
+    ws.addEventListener("error", () => {
+      clearTimeout(timer);
+      reject(new Error("cdp_navigate_ws_error"));
+    });
+  });
+}
+
 // Launch one CDP-ready standby container for a specific slot. Idempotent per
 // (profileDir, slot): concurrent prewarm calls and a start that is already
 // using the slot are both no-ops. Standbys are never registered as sessions;
@@ -973,6 +1045,7 @@ async function launchStandbySlot(opts: {
   slotIndex: number;
   chromeProfileName: string;
   proxyServerValue: string;
+  startUrl?: string;
 }): Promise<StandbySlot | null> {
   const profileDir = resolve(opts.profileDir);
   const { slotIndex, chromeProfileName } = opts;
@@ -980,7 +1053,16 @@ async function launchStandbySlot(opts: {
   const key = standbyKey(profileDir, slotIndex);
   const already = standbySlots.get(key);
   if (already) {
-    if (await waitRunning(already.containerName)) return already;
+    if (await waitRunning(already.containerName)) {
+      // An existing warm container may still be on about:blank (from before a
+      // target URL was configured, or after a page reset). Point it at the
+      // flow's start page again so the standby preview is meaningful.
+      if (opts.startUrl && opts.startUrl !== already.startUrl) {
+        await cdpNavigate(already.cdpHostPort, opts.startUrl).catch(() => {});
+        already.startUrl = opts.startUrl;
+      }
+      return already;
+    }
     // Standby died (OOM/kill) — drop it and replace rather than leaving a
     // permanently "warm" slot that fails the next adoption.
     standbySlots.delete(key);
@@ -1063,8 +1145,16 @@ async function launchStandbySlot(opts: {
       containerName: name,
       port,
       cdpHostPort,
+      startUrl: opts.startUrl,
     };
     standbySlots.set(key, standby);
+    if (opts.startUrl) {
+      await cdpNavigate(cdpHostPort, opts.startUrl).catch((err) => {
+        console.warn(
+          `[standby] slot ${slotIndex} startUrl navigation failed: ${err instanceof Error ? err.message : String(err)}`,
+        );
+      });
+    }
     return standby;
   } catch (err) {
     if (name) await docker("rm", "-f", name).catch(() => {});
@@ -1547,6 +1637,7 @@ const server = createServer(async (req, res) => {
         const prewarmSessionId = String(body.sessionId ?? "");
         const prewarmProfileDir = String(body.profileDir ?? "");
         const prewarmProxy = String(body.proxyServerValue ?? "");
+        const prewarmStartUrl = String(body.startUrl ?? "");
         const requestedSlots = numSlots(body);
         const rawIndices = Array.isArray(body.slotIndices) ? body.slotIndices.map(Number) : [];
         const indices = (rawIndices.length > 0 ? rawIndices : Array.from({ length: requestedSlots }, (_, i) => i))
@@ -1567,6 +1658,7 @@ const server = createServer(async (req, res) => {
                 slotIndex: slot,
                 chromeProfileName: names[i] ?? (slot === 0 ? "Default" : `Profile ${slot}`),
                 proxyServerValue: prewarmProxy,
+                startUrl: prewarmStartUrl,
               });
             } catch {
               // A single failed standby must not fail the whole prewarm call;
