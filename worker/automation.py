@@ -112,6 +112,18 @@ REQUEST_TIMEOUT_SECONDS = 10
 # was written to fix. See process_one()'s own comment for the full story.
 PER_RESULT_HARD_TIMEOUT_SECONDS = 60
 
+# PDF extraction is the one result type whose cost is set by an UNTRUSTED
+# external file, not by our own request budget: a huge or pathological PDF can
+# keep an extraction thread (and, when a C-level regex/decompress holds the GIL,
+# the whole worker) busy far past PER_RESULT_HARD_TIMEOUT_SECONDS, which the
+# per-result asyncio cap cannot forcibly cancel. These caps keep that case
+# bounded so a dead/heavy PDF is skipped like any other no-lead result instead
+# of freezing live progress. Values are deliberately generous: real lead-bearing
+# documents (rosters/directories) are normally well under these.
+_MAX_PDF_BYTES = 25 * 1024 * 1024   # 25 MB download cap
+_MAX_PDF_PAGES = 80                 # stop parsing after this many pages
+_PDF_PARSE_DEADLINE_SECONDS = 20    # wall-clock budget for page extraction
+
 # Task 22/24: a DEDICATED, generously-sized thread pool for search dispatch and
 # per-result extraction (PDF download + parse, page fetch), used everywhere
 # below instead of the implicit default executor (`run_in_executor(None, ...)`).
@@ -1285,19 +1297,37 @@ def _fetch_pdf_text(url: str) -> str:
     new embedded-PDF-link following (a result whose PAGE links to a PDF).
     """
     try:
-        resp = requests.get(
+        # Stream (not resp.content) so a huge/hostile file is cut off at
+        # _MAX_PDF_BYTES instead of being fully buffered in memory first.
+        with requests.get(
             url,
             headers={"User-Agent": BROWSER_USER_AGENT},
             timeout=REQUEST_TIMEOUT_SECONDS,
-        )
-        resp.raise_for_status()
-        reader = PdfReader(BytesIO(resp.content))
+            stream=True,
+        ) as resp:
+            resp.raise_for_status()
+            declared = resp.headers.get("Content-Length")
+            if declared and declared.isdigit() and int(declared) > _MAX_PDF_BYTES:
+                return ""
+            buf = bytearray()
+            for chunk in resp.iter_content(chunk_size=65536):
+                if not chunk:
+                    continue
+                buf.extend(chunk)
+                if len(buf) > _MAX_PDF_BYTES:
+                    return ""
+        reader = PdfReader(BytesIO(bytes(buf)))
         if reader.is_encrypted:
             return ""
-        # Collect across all pages — try/except per page so one bad page doesn't
-        # discard the whole document's text.
+        # Collect across pages — try/except per page so one bad page doesn't
+        # discard the whole document's text — but bound BOTH the page count and
+        # the wall-clock time so a slow/pathological document returns what it
+        # has instead of pinning this thread for minutes.
+        deadline = time.monotonic() + _PDF_PARSE_DEADLINE_SECONDS
         page_texts: list[str] = []
-        for page in reader.pages:
+        for idx, page in enumerate(reader.pages):
+            if idx >= _MAX_PDF_PAGES or time.monotonic() > deadline:
+                break
             try:
                 text = page.extract_text() or ""
             except Exception:

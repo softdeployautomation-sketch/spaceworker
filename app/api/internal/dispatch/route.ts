@@ -34,6 +34,14 @@ const LANE_SETTINGS_KEYS: Record<
   heavy: { enabled: "dispatchHeavyEnabled", max: "dispatchHeavyMaxConcurrent" },
 };
 
+// Phase B polls the worker once per running job each tick. Without a timeout a
+// wedged worker (an event loop starved by a stuck extraction thread) keeps the
+// dispatcher's fetch pending for undici's long default, which both delays every
+// other job's poll and is exactly the "no progress for 5+ minutes" the UI warns
+// about. 15s is far above a healthy worker's sub-second GET and below the tick
+// cadence's tolerance; a timeout is just a skipped poll (retried next tick).
+const WORKER_POLL_TIMEOUT_MS = 15_000;
+
 // A job can be deleted (DELETE /api/jobs/[id]) in the window between this
 // route claiming/dispatching it and a later update in an error-handling
 // path — Prisma throws P2025 ("record not found") for an update against a
@@ -425,7 +433,24 @@ export async function POST(req: Request) {
     try {
       const res = await fetch(`${workerBase}/jobs/${job.workerJobId}`, {
         headers: { Authorization: `Bearer ${workerToken}` },
+        signal: AbortSignal.timeout(WORKER_POLL_TIMEOUT_MS),
       });
+
+      // 404 means the worker has NO record of this job — it was restarted (or
+      // pruned) while the job was `running`. Unlike a transient 5xx, no future
+      // tick can ever resolve it, so failing it here is the completion of the
+      // Phase A 404 contract ("fail it, keep it failed") for the poll side.
+      // Leads found before the loss were already persisted on earlier ticks;
+      // only the un-polled tail is lost, and the user gets a clear retry path
+      // instead of a "running"/"stalled" row that waits out the 12h reaper.
+      if (isWorkerMissing(res.status)) {
+        await finalizeJobAndMeter(job, {
+          status: "failed",
+          error: "The worker restarted and lost this job while it was running. Please run it again.",
+        });
+        failed++;
+        continue;
+      }
 
       if (!res.ok) continue;
 
