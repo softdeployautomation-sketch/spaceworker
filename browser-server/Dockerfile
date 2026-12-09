@@ -20,6 +20,8 @@ RUN sed -i 's/^#\s*\(deb.*universe\)/\1/' /etc/apt/sources.list && \
     tzdata \
     websockify \
     novnc \
+    xclip \
+    xdotool \
     && rm -rf /var/lib/apt/lists/*
 
 # Locale + timezone — match the egress region (US / America/Chicago) so the

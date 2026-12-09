@@ -395,6 +395,50 @@ async function docker(...args: string[]): Promise<string> {
   return stdout.trim();
 }
 
+/**
+ * Clipboard bridge. noVNC 1.5 has NO automatic clipboard — its only path is a
+ * manual textarea panel — so plain Ctrl+C/Ctrl+V across the VNC boundary does
+ * not sync (owner report 2026-12-09). These helpers read/write the X CLIPBOARD
+ * selection inside the session's own container via `xclip`, exposed through the
+ * Bearer-gated routes below and driven by components/browser-session-panel.tsx.
+ *
+ * Text is capped so an absurd payload can neither blow the exec argv limit nor
+ * make one request hold the container hostage.
+ */
+const CLIPBOARD_MAX_CHARS = 200_000;
+
+/** The running container for a session, or null when it is not live. */
+function clipboardContainer(sessionId: string): string | null {
+  const session = registry.get(sessionId);
+  if (!session || session.status !== "running") return null;
+  return session.containerName ?? null;
+}
+
+async function readContainerClipboard(container: string): Promise<string> {
+  // `timeout ... || true`: with no selection owner xclip blocks waiting; an
+  // empty clipboard must return quickly, not hang the request.
+  return docker(
+    "exec",
+    container,
+    "sh",
+    "-c",
+    "timeout 3 xclip -selection clipboard -o || true",
+  );
+}
+
+async function writeContainerClipboard(container: string, text: string): Promise<void> {
+  // base64 keeps arbitrary bytes off the shell command line. xclip reads stdin,
+  // then stays behind in the container to own the X CLIPBOARD selection.
+  const encoded = Buffer.from(text, "utf8").toString("base64");
+  await docker(
+    "exec",
+    container,
+    "sh",
+    "-c",
+    `printf %s '${encoded}' | base64 -d | xclip -selection clipboard -in`,
+  );
+}
+
 async function waitRunning(container: string): Promise<boolean> {
   for (let i = 0; i < 10; i++) {
     try {
@@ -1387,6 +1431,25 @@ const server = createServer(async (req, res) => {
     json(res, 200, { sessions: [...registry.values()].map(publicSession) });
     return;
   }
+  // Clipboard bridge — read the remote X clipboard (see clipboardContainer).
+  if (req.method === "GET" && url === "/sessions/clipboard") {
+    const sid = new URL(req.url ?? "/", "http://internal").searchParams.get("sessionId") ?? "";
+    if (!/^[a-z0-9]+$/i.test(sid)) {
+      json(res, 400, { error: "Invalid sessionId" });
+      return;
+    }
+    const container = clipboardContainer(sid);
+    if (!container) {
+      json(res, 404, { error: "Session is not running" });
+      return;
+    }
+    try {
+      json(res, 200, { ok: true, text: await readContainerClipboard(container) });
+    } catch (e) {
+      json(res, 500, { error: e instanceof Error ? e.message : "clipboard read failed" });
+    }
+    return;
+  }
   // Clone egress routing (TASK_118 B8-3). Registered by the clone launcher —
   // the only code that knows which device a session egresses through. Handled
   // BEFORE the generic POST branch below, which requires a sessionId.
@@ -1490,6 +1553,36 @@ const server = createServer(async (req, res) => {
     const sessionId = String(body.sessionId ?? "");
     if (!/^[a-z0-9]+$/i.test(sessionId)) {
       json(res, 400, { error: "Invalid sessionId" });
+      return;
+    }
+    // Clipboard bridge — write local text to the remote X clipboard, and with
+    // `paste: true` deliver Ctrl+V to the focused remote window in one click.
+    if (url === "/sessions/clipboard") {
+      const text = typeof body.text === "string" ? body.text : "";
+      if (text.length > CLIPBOARD_MAX_CHARS) {
+        json(res, 413, { error: "Clipboard text is too large" });
+        return;
+      }
+      const container = clipboardContainer(sessionId);
+      if (!container) {
+        json(res, 404, { error: "Session is not running" });
+        return;
+      }
+      try {
+        await writeContainerClipboard(container, text);
+        if (body.paste === true) {
+          await docker(
+            "exec",
+            container,
+            "sh",
+            "-c",
+            "timeout 3 xdotool key --clearmodifiers ctrl+v || true",
+          ).catch(() => "");
+        }
+        json(res, 200, { ok: true });
+      } catch (e) {
+        json(res, 500, { error: e instanceof Error ? e.message : "clipboard write failed" });
+      }
       return;
     }
     try {

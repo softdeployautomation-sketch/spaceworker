@@ -136,6 +136,14 @@ export const browserRuntime = {
   relayControlStatus(deviceKey: string): Promise<RuntimeResult> {
     return call(`/relay/control-status?deviceKey=${encodeURIComponent(deviceKey)}`);
   },
+  /** Clipboard bridge — read the session container's X clipboard. */
+  getClipboard(sessionId: string): Promise<RuntimeResult> {
+    return call(`/sessions/clipboard?sessionId=${encodeURIComponent(sessionId)}`);
+  },
+  /** Clipboard bridge — write text to the container's X clipboard (paste=true also sends Ctrl+V). */
+  setClipboard(input: { sessionId: string; text: string; paste?: boolean }): Promise<RuntimeResult> {
+    return call("/sessions/clipboard", input);
+  },
   stop(sessionId: string): Promise<RuntimeResult> {
     return call("/sessions/stop", { sessionId });
   },

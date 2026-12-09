@@ -98,14 +98,18 @@ export default function BrowserSessionPanel({
     () => initialPreset?.id ?? ""
   );
   const [proxyMode, setProxyMode] = useState<"free" | "byo">("free");
-  // Defaults to the first configured exit node (not "Direct") — proxying is
-  // meant to be the primary experience here, not an opt-in extra a user has
-  // to remember to switch on before every session.
-  const [selectedNodeId, setSelectedNodeId] = useState(() => exitNodes[0]?.id ?? "");
+  // Defaults to DIRECT (the server's own IP). The free exit nodes are currently
+  // down, and a flagged datacenter exit node is exactly what makes Xfinity /
+  // Akamai answer "Access Denied" — a direct connection was live-verified to
+  // load login.xfinity.com and outlook.live.com (owner report 2026-12-09).
+  // Users can still pick a configured exit node explicitly when healthy.
+  const [selectedNodeId, setSelectedNodeId] = useState("");
   const [starting, setStarting] = useState(false);
   const [startError, setStartError] = useState("");
 
   const [busyId, setBusyId] = useState<string | null>(null);
+  // Per-session clipboard-bridge status text (noVNC has no auto clipboard).
+  const [clipMsg, setClipMsg] = useState<Record<string, string>>({});
   const [ipResult, setIpResult] = useState<
     Record<string, { ip?: string; error?: string }>
   >({});
@@ -351,6 +355,79 @@ export default function BrowserSessionPanel({
       }
     } catch {
       setIpResult((prev) => ({ ...prev, [sessionId]: { error: "Network error" } }));
+    }
+  }
+
+  function setClip(sessionId: string, msg: string) {
+    setClipMsg((prev) => ({ ...prev, [sessionId]: msg }));
+  }
+
+  // Local -> remote: read the user's clipboard (falling back to a prompt when
+  // the browser blocks programmatic read), put it on the remote X clipboard,
+  // then deliver Ctrl+V so it lands in the focused remote page.
+  async function pasteToBrowser(sessionId: string) {
+    setClip(sessionId, "Sending…");
+    let text = "";
+    try {
+      text = await navigator.clipboard.readText();
+    } catch {
+      /* clipboard read blocked — fall back to a prompt */
+    }
+    if (!text) {
+      text = window.prompt("Paste the text to send to the browser:") ?? "";
+    }
+    if (!text) {
+      setClip(sessionId, "");
+      return;
+    }
+    try {
+      const res = await fetch(`/api/browser-sessions/${sessionId}/clipboard`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ text, paste: true }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        setClip(
+          sessionId,
+          typeof data.error === "string" ? data.error : "Paste failed"
+        );
+        return;
+      }
+      setClip(sessionId, "Pasted into the browser");
+    } catch {
+      setClip(sessionId, "Paste failed");
+    }
+  }
+
+  // Remote -> local: copy text inside the remote page (Ctrl+C), then this reads
+  // the remote X clipboard and writes it into the user's real clipboard.
+  async function copyFromBrowser(sessionId: string) {
+    setClip(sessionId, "Reading…");
+    try {
+      const res = await fetch(`/api/browser-sessions/${sessionId}/clipboard`);
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        setClip(
+          sessionId,
+          typeof data.error === "string" ? data.error : "Copy failed"
+        );
+        return;
+      }
+      const text = typeof data.text === "string" ? data.text : "";
+      if (!text) {
+        setClip(sessionId, "Browser clipboard is empty — copy something in the remote first");
+        return;
+      }
+      try {
+        await navigator.clipboard.writeText(text);
+        setClip(sessionId, "Copied to your clipboard");
+      } catch {
+        window.prompt("Copy this text:", text);
+        setClip(sessionId, "Shown for manual copy");
+      }
+    } catch {
+      setClip(sessionId, "Copy failed");
     }
   }
 
@@ -802,6 +879,34 @@ export default function BrowserSessionPanel({
                             </div>
                           ) : (
                             <>
+                            {/* Clipboard bridge: noVNC has no auto clipboard, so
+                                these move text across the boundary through the
+                                container's X clipboard (xclip). */}
+                            <div className="mt-2 flex flex-wrap items-center gap-2">
+                              <button
+                                type="button"
+                                onClick={() => pasteToBrowser(s.id)}
+                                className="rounded-lg border border-zinc-300 px-3 py-1.5 text-xs font-medium text-zinc-600 transition-colors hover:bg-zinc-100 dark:border-zinc-700 dark:text-zinc-400 dark:hover:bg-zinc-800"
+                              >
+                                Paste → browser
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => copyFromBrowser(s.id)}
+                                className="rounded-lg border border-zinc-300 px-3 py-1.5 text-xs font-medium text-zinc-600 transition-colors hover:bg-zinc-100 dark:border-zinc-700 dark:text-zinc-400 dark:hover:bg-zinc-800"
+                              >
+                                Copy ← browser
+                              </button>
+                              {clipMsg[s.id] ? (
+                                <span className="text-xs text-zinc-500 dark:text-zinc-400">
+                                  {clipMsg[s.id]}
+                                </span>
+                              ) : (
+                                <span className="text-xs text-zinc-400 dark:text-zinc-500">
+                                  Copy inside the remote, then “Copy ← browser”.
+                                </span>
+                              )}
+                            </div>
                             <div className="relative mt-2 aspect-video w-full overflow-hidden rounded-lg border border-zinc-200 bg-black dark:border-zinc-800">
                               <iframe
                                 ref={(el) => {
