@@ -333,23 +333,33 @@ def duckduckgo_search_http(query: str, max_results: int) -> list[SearchResult]:
         "Cache-Control": "max-age=0",
     }
 
-    resp = requests.get(
-        _DDG_URL,
-        params={"q": query},
-        headers=DDG_HEADERS,
-        timeout=20,
-    )
-    # 403/429 from DDG's plain-HTTP endpoint is a block/rate-limit response, not a
-    # generic server error -- confirmed live 2026-09-11 (a real 403 was hit
-    # mid-testing). Previously this went straight to resp.raise_for_status(),
-    # raising a plain requests.HTTPError that neither of search_phase()'s two
-    # `except DDGBlockedError:` handlers catch, so the Playwright/exit-node
-    # fallback chain never ran -- the query just silently counted as one
-    # generic failure toward run_automation's consecutive-failure pause instead
-    # of getting the same graceful fallback a content-marker-detected block gets.
-    if resp.status_code in (403, 429):
+    try:
+        resp = requests.get(
+            _DDG_URL,
+            params={"q": query},
+            headers=DDG_HEADERS,
+            timeout=20,
+        )
+    except requests.RequestException as exc:
+        # A network/DNS/timeout failure is not a result set either. Surface it as the
+        # same DDGBlockedError the fallback chain already handles, so a transient
+        # requests error still gets the Playwright attempt instead of bypassing
+        # search_phase()'s `except DDGBlockedError:` (and, on the single-query path,
+        # failing the whole job outright).
+        raise DDGBlockedError(f"DuckDuckGo request failed: {exc}") from exc
+    # DO NOT gate only on 403/429. LIVE-CONFIRMED 2026-12-03: DuckDuckGo's
+    # anomaly/CAPTCHA challenge is served as **HTTP 202** -- a success status that
+    # raise_for_status() does NOT raise on. If that challenge page's body ever stops
+    # matching _DDG_BLOCK_MARKERS (or arrives altered/empty), the HTML parser below
+    # finds zero `.result` elements and returns [] with no exception, so
+    # search_phase() treats it as a genuine empty result set and never runs
+    # Playwright -- exactly the "0 leads, error=None" failure. Treat every non-200
+    # response as "this path is blocked" so the browser fallback always fires. (202
+    # is the confirmed block; the rest also covers 4xx/5xx that would otherwise raise
+    # a raw requests.HTTPError past the DDGBlockedError handlers in
+    # search_phase()/resilient_ddg_search().)
+    if resp.status_code != 200:
         raise DDGBlockedError(f"DuckDuckGo returned HTTP {resp.status_code} (rate-limited/blocked)")
-    resp.raise_for_status()
     if _is_ddg_block_page(resp.text):
         raise DDGBlockedError("DuckDuckGo served an anti-bot challenge page")
     return _parse_ddg_html(resp.text, _DDG_URL, max_results)
@@ -1073,6 +1083,19 @@ async def search_phase(query: str, params: dict, job_dir: str,
             return await duckduckgo_search_paginated(pdf_query, max_results, pages_per_query, job_dir, on_step)
         except _BlockedByCaptchaError:
             pass  # fall through to the plain single-page path below
+        except Exception as exc:  # noqa: BLE001 -- degrade, never fail the whole query
+            # ANY other failure of the multi-page browser path (missing chromium
+            # binary / launch error, navigation timeout, OOM, profile-lock
+            # contention) must not fail the query: the HTTP-first single-page chain
+            # below is fully functional and strictly better than zero results.
+            # LIVE-CONFIRMED 2026-12-09: with the UI's pagesPerQuery=10, a missing
+            # worker chromium binary raised a generic playwright Error here; every
+            # query failed and run_automation() outage-paused the job at 0 leads
+            # ("No leads found"). Only _BlockedByCaptchaError was caught before.
+            if on_step is not None:
+                await on_step(
+                    f"Multi-page browse failed ({type(exc).__name__}) — retrying single-page for: {query}"
+                )
 
     loop = asyncio.get_event_loop()
     try:
