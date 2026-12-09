@@ -338,7 +338,7 @@ function buildPlaywrightVncArgs(session: Session): string[] {
     "-p", `${session.port}:6080`,
     "-v", profileMount,
     "-e", "CHROME_PROFILE_DIR=/home/user/chrome-profile",
-    "-e", "CHROME_FLAGS=--no-sandbox --disable-dev-shm-usage --disable-blink-features=AutomationControlled --disable-gpu --disable-software-rasterizer --disable-features=IsolateOrigins,site-per-process --window-size=1280,720",
+    "-e", "CHROME_FLAGS=--no-sandbox --disable-dev-shm-usage --disable-blink-features=AutomationControlled --use-gl=angle --use-angle=swiftshader --enable-unsafe-swiftshader --ignore-gpu-blocklist --disable-features=IsolateOrigins,site-per-process --window-size=1920,1080 --lang=en-US",
   ];
   args.push(
     ...cdpDockerArgs({
@@ -355,7 +355,7 @@ function buildPlaywrightVncArgs(session: Session): string[] {
   let chromeFlags = session.proxyServerValue
     ? `--proxy-server=${session.proxyServerValue} `
     : "";
-  chromeFlags += `--no-sandbox --disable-dev-shm-usage --disable-blink-features=AutomationControlled --disable-gpu --disable-software-rasterizer --disable-features=IsolateOrigins,site-per-process --window-size=1280,720 --profile-directory=${primaryProfile} ${hideBubble}`;
+  chromeFlags += `--no-sandbox --disable-dev-shm-usage --disable-blink-features=AutomationControlled --use-gl=angle --use-angle=swiftshader --enable-unsafe-swiftshader --ignore-gpu-blocklist --disable-features=IsolateOrigins,site-per-process --window-size=1920,1080 --lang=en-US --profile-directory=${primaryProfile} ${hideBubble}`;
   args.push(
     "-e",
     "CHROME_PROFILE_DIR=/home/user/chrome-profile",
@@ -365,6 +365,12 @@ function buildPlaywrightVncArgs(session: Session): string[] {
     `CHROME_SLOTS=${session.slots}`,
     "-e",
     `CHROME_PROFILE_NAMES=${JSON.stringify(session.chromeProfileNames)}`,
+    "-e",
+    "TZ=America/Chicago",
+    "-e",
+    "LANG=en_US.UTF-8",
+    "-e",
+    "LC_ALL=en_US.UTF-8",
   );
   if (session.pinnedBrowserPath) {
     if (!session.pinnedRoot || !session.pinnedContainerRoot) {

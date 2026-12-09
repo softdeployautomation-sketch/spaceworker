@@ -17,7 +17,7 @@ const APP_BASE_URL = process.env.APP_BASE_URL ?? "http://localhost:3400";
  * transient drop without a manual reload.
  *
  * `resize=scale` is required: noVNC 1.0.0 defaults `resize` to `off`
- * (app/ui.js:164), so the 1280x720 framebuffer is drawn at native size and
+ * (app/ui.js:164), so the 1920x1080 framebuffer is drawn at native size and
  * cropped inside the smaller panel/pop-out iframe (owner report 2026-12-03,
  * "too zoomed"). `scale` sets `scaleViewport = true` and CSS-scales the whole
  * desktop to fit. `remote` (SetDesktopSize/RandR) is avoided — Xvfb/x11vnc

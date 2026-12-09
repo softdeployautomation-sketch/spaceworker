@@ -29,8 +29,32 @@ export async function DELETE(
     );
   }
 
-  // DB first — the directory is best-effort cleanup on top of it.
-  await prisma.browserProfile.delete({ where: { id: profile.id } });
+  // A profile that has ever been used has BrowserSession rows referencing it,
+  // and that FK is Restrict — so a bare browserProfile.delete throws P2003 and
+  // the delete silently fails in the UI (owner report 2026-12-09: "shows
+  // deleted but the profile still remains"). Delete the dependent sessions and
+  // the profile in one transaction; refuse only if a session is genuinely live.
+  try {
+    await prisma.$transaction(async (tx) => {
+      const active = await tx.browserSession.count({
+        where: { profileId: profile.id, status: { in: ["starting", "running"] } },
+      });
+      if (active > 0) {
+        throw new Error("PROFILE_ACTIVE");
+      }
+      await tx.browserSession.deleteMany({ where: { profileId: profile.id } });
+      await tx.browserProfile.delete({ where: { id: profile.id } });
+    });
+  } catch (e) {
+    if (e instanceof Error && e.message === "PROFILE_ACTIVE") {
+      return NextResponse.json(
+        { error: "Cannot delete a profile that is currently in use" },
+        { status: 400 }
+      );
+    }
+    console.error("Failed to delete profile", e);
+    return NextResponse.json({ error: "Failed to delete profile" }, { status: 500 });
+  }
 
   try {
     await deleteProfileDir(profile.dirPath);

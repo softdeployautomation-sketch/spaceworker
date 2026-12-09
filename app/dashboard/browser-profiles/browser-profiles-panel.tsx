@@ -35,6 +35,7 @@ export default function BrowserProfilesPanel({
   const [newName, setNewName] = useState("");
   const [formError, setFormError] = useState("");
   const [deletingId, setDeletingId] = useState<string | null>(null);
+  const [deleteError, setDeleteError] = useState("");
   const [saving, setSaving] = useState(false);
 
   async function createProfile() {
@@ -74,13 +75,19 @@ export default function BrowserProfilesPanel({
       confirmLabel: "Delete",
     }))) return;
     setDeletingId(p.id);
+    setDeleteError("");
     try {
       const res = await fetch(`/api/browser-profiles/${p.id}`, { method: "DELETE" });
       if (res.ok) {
         setProfiles((prev) => prev.filter((x) => x.id !== p.id));
+      } else {
+        const data = await res.json().catch(() => ({}));
+        setDeleteError(
+          typeof data.error === "string" ? data.error : "Failed to delete profile"
+        );
       }
     } catch {
-      // ignore transient delete errors
+      setDeleteError("Network error — please try again");
     } finally {
       setDeletingId(null);
     }
@@ -104,6 +111,10 @@ export default function BrowserProfilesPanel({
           </button>
         )}
       </div>
+
+      {deleteError && (
+        <p className="mt-4 text-sm text-red-600 dark:text-red-400">{deleteError}</p>
+      )}
 
       {creating && (
         <div className="mt-4 max-w-xl rounded-xl border border-zinc-200 bg-white p-4 shadow-sm dark:border-zinc-800 dark:bg-zinc-900">
