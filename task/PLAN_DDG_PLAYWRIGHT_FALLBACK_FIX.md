@@ -1,6 +1,6 @@
 # PLAN / INSURANCE — DDG HTTP 202 → Playwright fallback hardening
 
-Status: ROOT CAUSE FIXED LIVE (browser install) + CODE HARDENING READY (deploy/commit pending)
+Status: DEPLOYED (browser install + code hardening live; CI run 48209428429 shipped `main` b99b162)
 Started: 2026-12-09
 Owner task: extraction worker returning 0 leads (UI says "No leads found", job paused)
 
@@ -144,15 +144,15 @@ C. **Durability (found while fixing):** `.github/workflows/deploy.yml` pip-insta
   orphaned Playwright drivers/chrome by exact name (NOT `pkill -f`, which matched and
   killed my own SSH shell). Memory recovered to ~5 GiB available.
 
-8. [~] DEPLOY CODE HARDENING (OWNER APPROVED 2026-12-09: commit+push main, then deploy):
-       The browser install is already live (operational). The `automation.py`
-       fall-through hardening is local-only. Deploy = tar `worker/automation.py` →
-       `/opt/spaceworker/worker/automation.py`, `chown trmm:trmm`,
-       `systemctl restart extraction-worker`, verify remote md5
-       `d36bb77f45b8a3e9602a33a680b3644b`.
-       NOTE: CI ships `worker/` + `deploy.yml` from `main` (§3); a box-only deploy
-       reverts on the next CI deploy unless committed/pushed to `main` (owner did not
-       ask for a commit yet). Recommend commit+push both files, then CI deploy.
+8. [x] DEPLOY CODE HARDENING — DONE 2026-12-09:
+       - committed `09b595d` (hardening) then `b99b162` (PDF stall/lost-job),
+         pushed to `main`.
+       - IMPORTANT: a push does NOT deploy — the deploy job is
+         `workflow_dispatch` only. Deployed with
+         `gh workflow run deploy.yml --ref main` → run **48209428429** success.
+       - remote `/opt/spaceworker/worker/automation.py` md5 =
+         `655ef525d3d4c2fc62d17b031ae858ef` (b99b162, = DDG hardening +
+         PDF caps); both `spaceworker` + `extraction-worker` restarted 03:09 CET.
 9. [ ] Cleanup: remove `/tmp/ddgfix*` (ours, already removed) and the stale Dec-3
        `/tmp/test_*ddg*.py` / `test_worker_job.py` (they embed the worker bearer token
        in world-readable `/tmp` files — recommend rotating `WORKER_AUTH_TOKEN`).

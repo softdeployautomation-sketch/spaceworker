@@ -1,6 +1,6 @@
 # PLAN / INSURANCE — PDF step "stalled >5 min" + orphaned `running` job
 
-Status: CODE DONE + VERIFIED (py_compile, tsc, unit test, live scratch parse); deploy NOT yet approved
+Status: DEPLOYED + VERIFIED (2026-12-09 ~03:09 CET; CI run 48209428429)
 Started: 2026-12-09
 Owner symptom: UI job shows `Currently: Reading a PDF at
 https://hawaiicre.com/wp-content/uploads/2017/09/1888-Kalakaua-Ave.pdf` and
@@ -60,15 +60,26 @@ B. `worker/automation.py` `_fetch_pdf_text()`:
    `26214400 / 80 / 20`.
 3. [x] `npx tsc --noEmit` → exit 0; `npx tsx --test tests/dispatch-queue.test.ts`
    → 11 pass / 0 fail.
-4. [ ] After deploy: the existing orphan `cmxfg33…` is failed by the 404 branch
-   on the first dispatcher tick; confirm remote `automation.py` md5; then a
-   fresh bounded live UI/worker job reaches `done`.
+4. [x] After deploy (run 48209428429, success):
+   - remote `/opt/spaceworker/worker/automation.py` md5 =
+     `655ef525d3d4c2fc62d17b031ae858ef` (matches local); `_MAX_PDF_*` present.
+   - both `spaceworker` + `extraction-worker` restarted 03:09 CET.
+   - the old orphan `cmxfg33…` had already become `stopped` (user stop), so the
+     404 branch did not get to act on it — but the new error string
+     "The worker restarted and lost this job…" is present in the deployed
+     `.next` bundle (2 files), so the Phase B 404 path is shipped and will fire
+     for the next worker-lost `running` job.
+   - fresh bounded live job through the real worker (`engine=ddg`,
+     `pagesPerQuery=2`, PDF-heavy query): **status=done, 116 leads, no stall**.
 
 ## Deploy
-- Not deployed. Web change ships as compiled `.next` via CI (`Build & Deploy`);
-  worker change ships via CI `worker/`. Pushing to `main` + CI deploy ships both.
-- **Ask owner before deploy** (playbook §2). Also: the current orphan row needs
-  either the deploy (auto-fails on next tick) or a deliberate DB update.
+- [x] Committed `b99b162` and pushed to `main`. **A push alone does NOT deploy:**
+  the deploy job is gated `workflow_dispatch` ("manual only"), so the push run
+  only builds/typechecks. Deployed via `gh workflow run deploy.yml --ref main`
+  → run **48209428429** (success): `.next` (web) + `worker/` both shipped.
+- Note: `09b595d`'s earlier push also never deployed (same manual-only gate);
+  this manual deploy shipped everything on `main`, so the DDG hardening is now
+  live too (see `PLAN_DDG_PLAYWRIGHT_FALLBACK_FIX.md`).
 
 ## Safety
 - No schema change, no `.env`, no migration.
