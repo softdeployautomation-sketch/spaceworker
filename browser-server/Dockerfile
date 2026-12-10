@@ -22,7 +22,21 @@ RUN sed -i 's/^#\s*\(deb.*universe\)/\1/' /etc/apt/sources.list && \
     novnc \
     xclip \
     xdotool \
+    gnupg \
     && rm -rf /var/lib/apt/lists/*
+
+# Real, branded Google Chrome — NOT the Playwright "Chrome for Testing" build.
+# Chrome for Testing reports `Chromium` in navigator.userAgentData.brands and
+# the Sec-CH-UA header while its UA string still says Chrome/...; Akamai (which
+# fronts login.xfinity.com) treats that brand/UA mismatch as automation. Branded
+# Chrome reports `Google Chrome` and is self-consistent.
+RUN curl -fsSL https://dl.google.com/linux/linux_signing_key.pub \
+      | gpg --dearmor -o /usr/share/keyrings/google-chrome.gpg \
+  && echo "deb [arch=amd64 signed-by=/usr/share/keyrings/google-chrome.gpg] https://dl.google.com/linux/chrome/deb/ stable main" \
+       > /etc/apt/sources.list.d/google-chrome.list \
+  && for i in 1 2 3; do apt-get update && break || sleep 5; done \
+  && apt-get install -y --no-install-recommends google-chrome-stable \
+  && rm -rf /var/lib/apt/lists/*
 
 # Locale + timezone — match the egress region (US / America/Chicago) so the
 # browser's clock and locale agree with its IP address. A UTC clock and a
@@ -46,8 +60,8 @@ RUN mkdir -p /opt/novnc \
   && test -f /opt/novnc/vnc.html
 # Chrome profile directory (mounted over by docker run -v)
 ENV CHROME_PROFILE_DIR=/home/user/chrome-profile
-# Playwright Chromium binary location
-ENV CHROME_BIN=/ms-playwright/chromium-1169/chrome-linux/chrome
+# Branded Google Chrome (installed above) — not the Chrome for Testing build
+ENV CHROME_BIN=/usr/bin/google-chrome-stable
 # X display — Chrome must connect to Xvfb on :99
 ENV DISPLAY=:99
 RUN mkdir -p /home/user && chown -R root:root /home/user
@@ -57,7 +71,15 @@ RUN mkdir -p /home/user && chown -R root:root /home/user
 # context" — a loud bot tell on bot.sannysoft.com). Instead render GL in software via
 # ANGLE/SwiftShader (--use-gl=angle --use-angle=swiftshader --enable-unsafe-swiftshader),
 # which keeps the GPU process up with a real WebGL context and no black screen.
-ENV CHROME_FLAGS="--no-sandbox --disable-dev-shm-usage --disable-blink-features=AutomationControlled --use-gl=angle --use-angle=swiftshader --enable-unsafe-swiftshader --ignore-gpu-blocklist --disable-features=IsolateOrigins,site-per-process --window-size=1920,1080 --lang=en-US"
+# --webrtc-ip-handling-policy=disable_non_proxied_udp: WebRTC gathers ICE
+# candidates over UDP, which an HTTP/SOCKS proxy does NOT tunnel — a page can
+# read the host candidate (container IP 172.17.x) and the STUN srflx candidate
+# (the real public egress IP) even when every HTTP request is proxied. This
+# policy emits no candidates unless UDP rides the proxy, so neither leaks.
+# Safe here: noVNC streams over WebSocket, not WebRTC, so nothing in the
+# viewer depends on WebRTC UDP. (The enterprise spelling
+# --force-webrtc-ip-handling-policy does NOT work as a command-line flag.)
+ENV CHROME_FLAGS="--no-sandbox --disable-dev-shm-usage --disable-blink-features=AutomationControlled --use-gl=angle --use-angle=swiftshader --enable-unsafe-swiftshader --ignore-gpu-blocklist --disable-features=IsolateOrigins,site-per-process --window-size=1920,1080 --lang=en-US --no-first-run --no-default-browser-check --webrtc-ip-handling-policy=disable_non_proxied_udp"
 
 # noVNC listens on 6080 via websockify proxying x11vnc on 5900
 EXPOSE 6080
@@ -74,7 +96,7 @@ CMD sh -c '\
   sleep 1 && \
   DISPLAY=:99 fluxbox & \
   sleep 2 && \
-  DISPLAY=:99 $CHROME_BIN $CHROME_FLAGS --user-data-dir=$CHROME_PROFILE_DIR --remote-debugging-port=9222 & \
+  DISPLAY=:99 $CHROME_BIN $CHROME_FLAGS --user-data-dir=$CHROME_PROFILE_DIR ${CHROME_REMOTE_DEBUG:+--remote-debugging-port=9222} & \
   sleep 3 && \
   x11vnc -display :99 -nopw -forever -shared -bg & \
   sleep 1 && \

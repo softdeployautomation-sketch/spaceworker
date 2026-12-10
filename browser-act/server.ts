@@ -263,6 +263,65 @@ async function resolveOne(frame: Frame, candidate: Record<string, unknown>): Pro
   }
 }
 
+/** Random integer in [min, max] inclusive. */
+function randInt(min: number, max: number): number {
+  return min + Math.floor(Math.random() * (max - min + 1));
+}
+
+/**
+ * Move the cursor to a jittered point inside the element over several steps and
+ * pause, the way a hand on a trackpad does. Playwright's own click teleports
+ * the cursor in a single move event — a zero-trajectory control path that
+ * behavioural layers on login endpoints score against (arXiv 2607.18659).
+ * Returns the click position relative to the element, or null when the element
+ * has no box (hidden / detached) so callers can fall back to a plain click.
+ */
+async function humanApproach(page: Page, locator: Locator): Promise<{ x: number; y: number } | null> {
+  const box = await locator.boundingBox().catch(() => null);
+  if (!box || box.width <= 0 || box.height <= 0) return null;
+  const x = box.x + box.width * (0.35 + Math.random() * 0.3);
+  const y = box.y + box.height * (0.35 + Math.random() * 0.3);
+  await page.mouse.move(x, y, { steps: randInt(12, 26) });
+  await page.waitForTimeout(randInt(70, 240));
+  return { x: x - box.x, y: y - box.y };
+}
+
+/** Click with a human cursor approach; plain click when there is no box. */
+async function humanClick(locator: Locator, timeout: number): Promise<void> {
+  const page = locator.page();
+  const pos = await humanApproach(page, locator);
+  if (pos) await locator.click({ timeout, position: pos });
+  else await locator.click({ timeout });
+}
+
+/**
+ * Focus the field with a human click, then type character by character with a
+ * variable cadence and occasional thinking pauses — instead of locator.fill(),
+ * which writes the whole value in one shot with no keystroke events at all.
+ * Falls back to locator.fill() when the element cannot take focus by click, so
+ * a non-focusable field never silently loses its input.
+ */
+async function humanType(locator: Locator, value: string): Promise<void> {
+  const page = locator.page();
+  await humanClick(locator, 10_000).catch(() => undefined);
+  const focused = await locator.evaluate((el) => document.activeElement === el).catch(() => false);
+  if (!focused) {
+    await locator.fill(value, { timeout: 15_000 });
+    return;
+  }
+  // Select-all so a pre-filled field is replaced, not appended to.
+  await page.keyboard.press("Control+A").catch(() => undefined);
+  await page.waitForTimeout(randInt(60, 200));
+  // Long values keep a tighter cadence so a 200-char payload cannot eat the
+  // route's 120s budget; short values get the natural, variable rhythm.
+  const slow = value.length <= 60;
+  for (const ch of value) {
+    await page.keyboard.type(ch);
+    await page.waitForTimeout(slow ? randInt(45, 165) : randInt(20, 55));
+    if (slow && Math.random() < 0.06) await page.waitForTimeout(randInt(250, 650));
+  }
+}
+
 /** Resolve the first candidate that is visible and (where relevant) enabled. */
 async function resolveLocator(page: Page, spec: Record<string, unknown>): Promise<Locator> {
   const candidates = Array.isArray(spec.candidates)
@@ -416,7 +475,7 @@ async function choosePasswordLogin(page: Page, labels: string[]): Promise<Record
       if (locator === null) locator = await resolveOne(frameOf(page), { by: "text", text: label, exact: false });
       if (locator === null) continue;
       try {
-        await locator.click({ timeout: 5_000 });
+        await humanClick(locator, 5_000);
         clicked.push(label);
         await page.waitForTimeout(1_200);
       } catch {
@@ -431,8 +490,11 @@ async function choosePasswordLogin(page: Page, labels: string[]): Promise<Record
   // If Google rejected the email itself there is no password step to find.
   // Distinguish that from a genuine "no password option" layout change so the
   // operator sees "account not found" instead of a misleading solver error.
+  // Google serves typographic apostrophes (U+2019) and variable spacing, so
+  // compare a lowercase alphanumerics-only digest of the page text.
   const pageText = (await page.textContent("body").catch(() => "")) ?? "";
-  if (/couldn'?t find (this|your) (google )?account/i.test(pageText) || /enter a valid email/i.test(pageText)) {
+  const compact = pageText.toLowerCase().replace(/[^a-z0-9]+/g, "");
+  if (/couldntfind(this|your)(google)?account/.test(compact) || /enteravalidemail/.test(compact)) {
     return { ok: false, error: "account_not_found" };
   }
   return { ok: false, error: clicked.length > 0 ? "password_option_not_found" : "password_option_missing", clicked };
@@ -463,7 +525,7 @@ async function chooseAuthMethod(page: Page, prefer: string[]): Promise<Record<st
         const navigated = page
           .waitForURL((u) => u.toString() !== before, { timeout: 5_000 })
           .catch(() => undefined);
-        await locator.click({ timeout: 5_000 });
+        await humanClick(locator, 5_000);
         await Promise.race([navigated, page.waitForTimeout(2_000)]);
         await page.waitForLoadState("domcontentloaded", { timeout: 5_000 }).catch(() => undefined);
         await page.waitForTimeout(500);
@@ -507,8 +569,7 @@ async function perform(body: Record<string, unknown>): Promise<Record<string, un
     case "fill": {
       const locator = await resolveLocator(page, (body.locator as Record<string, unknown>) ?? {});
       const value = str(body, "value");
-      await locator.click({ timeout: 10_000 }).catch(() => undefined);
-      await locator.fill(value, { timeout: 15_000 });
+      await humanType(locator, value);
       return { ok: true, filled: true };
     }
     case "click": {
@@ -523,18 +584,22 @@ async function perform(body: Record<string, unknown>): Promise<Record<string, un
         const navigated = page
           .waitForURL((u) => u.toString() !== before, { timeout })
           .catch(() => undefined);
-        await locator.click({ timeout });
+        await humanClick(locator, timeout);
         await Promise.race([navigated, page.waitForTimeout(2_000)]);
         await page.waitForLoadState("domcontentloaded", { timeout: 5_000 }).catch(() => undefined);
         await page.waitForTimeout(500);
       } else {
-        await locator.click({ timeout });
+        await humanClick(locator, timeout);
         await page.waitForTimeout(num(body, "settleMs", 750, 0, 10_000));
       }
       return { ok: true, url: page.url(), snapshot: await snapshot(page, {}) };
     }
     case "press": {
       const key = str(body, "key");
+      // Enter/Return is almost always the submit keystroke; a human pauses
+      // 400–1500 ms between finishing a field and pressing it, and Akamai
+      // scores keydown latency on the login form.
+      if (/^(enter|return)$/i.test(key)) await page.waitForTimeout(randInt(400, 1_500));
       await page.keyboard.press(key);
       await page.waitForTimeout(num(body, "settleMs", 500, 0, 10_000));
       return { ok: true, url: page.url() };

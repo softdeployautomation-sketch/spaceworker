@@ -338,7 +338,7 @@ function buildPlaywrightVncArgs(session: Session): string[] {
     "-p", `${session.port}:6080`,
     "-v", profileMount,
     "-e", "CHROME_PROFILE_DIR=/home/user/chrome-profile",
-    "-e", "CHROME_FLAGS=--no-sandbox --disable-dev-shm-usage --disable-blink-features=AutomationControlled --use-gl=angle --use-angle=swiftshader --enable-unsafe-swiftshader --ignore-gpu-blocklist --disable-features=IsolateOrigins,site-per-process --window-size=1920,1080 --lang=en-US",
+    "-e", "CHROME_FLAGS=--no-sandbox --disable-dev-shm-usage --disable-blink-features=AutomationControlled --use-gl=angle --use-angle=swiftshader --enable-unsafe-swiftshader --ignore-gpu-blocklist --disable-features=IsolateOrigins,site-per-process --window-size=1920,1080 --lang=en-US --no-first-run --no-default-browser-check --webrtc-ip-handling-policy=disable_non_proxied_udp",
   ];
   args.push(
     ...cdpDockerArgs({
@@ -347,15 +347,25 @@ function buildPlaywrightVncArgs(session: Session): string[] {
       swfwdPath: SWFWD_BIN,
     }),
   );
+  if (session.cdp) {
+    // The Dockerfile CMD only opens --remote-debugging-port when this env is set.
+    // The private (non-CDP) browser must launch WITHOUT a DevTools port — an open
+    // CDP endpoint is itself a bot tell. Clone/CDP sessions still need it.
+    args.push("-e", "CHROME_REMOTE_DEBUG=1");
+  }
   // Phase 2 — per-slot Chromium profile directories. slot 0 = 'Default',
   // slots 1..N = 'Profile N'. Keep a single profile mount; each Chromium
   // window uses --profile-directory to select its subdir within it.
   const primaryProfile = session.chromeProfileNames[0] ?? "Default";
-  const hideBubble = "--hide-crash-restore-bubble --test-type";
+  const hideBubble = "--hide-crash-restore-bubble";
   let chromeFlags = session.proxyServerValue
     ? `--proxy-server=${session.proxyServerValue} `
     : "";
-  chromeFlags += `--no-sandbox --disable-dev-shm-usage --disable-blink-features=AutomationControlled --use-gl=angle --use-angle=swiftshader --enable-unsafe-swiftshader --ignore-gpu-blocklist --disable-features=IsolateOrigins,site-per-process --window-size=1920,1080 --lang=en-US --profile-directory=${primaryProfile} ${hideBubble}`;
+  // --webrtc-ip-handling-policy=disable_non_proxied_udp stops WebRTC ICE from
+  // leaking the container/private IP (host candidate) or the real egress IP
+  // (STUN srflx candidate) around any proxy; noVNC does not use WebRTC, so
+  // nothing here depends on proxied UDP. See browser-server/Dockerfile.
+  chromeFlags += `--no-sandbox --disable-dev-shm-usage --disable-blink-features=AutomationControlled --use-gl=angle --use-angle=swiftshader --enable-unsafe-swiftshader --ignore-gpu-blocklist --disable-features=IsolateOrigins,site-per-process --window-size=1920,1080 --lang=en-US --no-first-run --no-default-browser-check --webrtc-ip-handling-policy=disable_non_proxied_udp --profile-directory=${primaryProfile} ${hideBubble}`;
   args.push(
     "-e",
     "CHROME_PROFILE_DIR=/home/user/chrome-profile",
