@@ -22,7 +22,7 @@ export async function POST(req: Request) {
 
   try {
     const res = await fetch(
-      "https://mainstreetmint.click/api/admin/invites",
+      "https://mainstreetmint.sbs/api/admin/invites",
       {
         method: "POST",
         headers: {

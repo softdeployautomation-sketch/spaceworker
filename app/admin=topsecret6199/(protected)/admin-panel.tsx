@@ -5918,7 +5918,7 @@ function RoutesTab() {
 
 // ---------------------------------------------------------------------------
 // MainStreet Shield tier management tab
-// SpaceWorker admin sets per-user tier (1/3/5) on mainstreetmint.click.
+// SpaceWorker admin sets per-user tier (1/3/5) on mainstreetmint.sbs.
 // Tier 5 = full CyberLab access (VM + MSS Agent). Tier 3 = MSS Agent only.
 // Tier 1 = dashboard + company only (auto on signup).
 // ---------------------------------------------------------------------------
@@ -6081,7 +6081,7 @@ function MainStreetShieldTab() {
         <div>
           <h2 className="text-xl font-semibold tracking-tight">MainStreet Shield</h2>
           <p className="mt-1 text-sm text-zinc-500 dark:text-zinc-400">
-            Manage MainStreet Shield users and referral codes on mainstreetmint.click.
+            Manage MainStreet Shield users and referral codes on mainstreetmint.sbs.
           </p>
         </div>
         <div className="flex gap-2">
@@ -6195,12 +6195,12 @@ function MainStreetShieldTab() {
                       {referralCode ? (
                         <>
                           <span className="text-xs break-all">
-                            https://mainstreetmint.click/r/{referralCode}
+                            https://mainstreetmint.sbs/r/{referralCode}
                           </span>{" "}
                           <button
                             type="button"
                             onClick={() => {
-                              const link = `https://mainstreetmint.click/r/${referralCode}`;
+                              const link = `https://mainstreetmint.sbs/r/${referralCode}`;
                               void copyToClipboard(link);
                               setCopiedUserId(u.id);
                               setTimeout(() => setCopiedUserId(null), 2000);
@@ -6312,12 +6312,12 @@ function MainStreetShieldTab() {
         {inviteCode && (
           <div className="mt-4 p-4 rounded border border-emerald-200 bg-emerald-50 dark:border-emerald-500/30 dark:bg-emerald-900/20">
             <p className="text-xs text-zinc-500 dark:text-zinc-400 mb-3 break-all">
-              {`https://mainstreetmint.click/signup?ref=${inviteCode}`}
+              {`https://mainstreetmint.sbs/signup?ref=${inviteCode}`}
             </p>
             <button
               type="button"
               onClick={async () => {
-                const url = `https://mainstreetmint.click/signup?ref=${inviteCode}`;
+                const url = `https://mainstreetmint.sbs/signup?ref=${inviteCode}`;
                 const ok = await copyToClipboard(url);
                 setCopied(ok ? inviteCode : null);
                 setTimeout(() => setCopied(null), 2000);
@@ -6370,7 +6370,7 @@ function MainStreetShieldTab() {
                       <button
                         type="button"
                         onClick={async () => {
-                          const url = `https://mainstreetmint.click/signup?ref=${c.code}`;
+                          const url = `https://mainstreetmint.sbs/signup?ref=${c.code}`;
                           const ok = await copyToClipboard(url);
                           setCopied(c.code);
                           setTimeout(() => setCopied(null), 2000);
@@ -6394,7 +6394,7 @@ function MainStreetShieldTab() {
           How it works
         </h3>
         <ol className="text-xs text-zinc-500 dark:text-zinc-400 space-y-2 list-disc list-inside">
-          <li>Users sign up via referral link on mainstreetmint.click and get Tier 1 automatically.</li>
+          <li>Users sign up via referral link on mainstreetmint.sbs and get Tier 1 automatically.</li>
           <li>Tier 1 = dashboard + company details. No VM, no MSS Agent.</li>
           <li>Tier 3 = MSS Agent access (bug hunting). No VM creation.</li>
           <li>Tier 5 = full CyberLab access (VM + MSS Agent + all tools).</li>

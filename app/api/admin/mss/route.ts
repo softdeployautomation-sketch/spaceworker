@@ -23,7 +23,7 @@ export async function GET(req: Request) {
 
   try {
     const url = new URL(
-      "https://mainstreetmint.click/api/admin/prompts",
+      "https://mainstreetmint.sbs/api/admin/prompts",
     );
     if (companyId) url.searchParams.set("companyId", companyId);
 
@@ -76,7 +76,7 @@ export async function POST(req: Request) {
 
   try {
     const res = await fetch(
-      "https://mainstreetmint.click/api/admin/prompts",
+      "https://mainstreetmint.sbs/api/admin/prompts",
       {
         method: "POST",
         headers: {

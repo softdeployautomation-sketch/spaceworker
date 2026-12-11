@@ -29,7 +29,7 @@ export async function PATCH(req: Request) {
 
   try {
     const res = await fetch(
-      "https://mainstreetmint.click/api/admin/users",
+      "https://mainstreetmint.sbs/api/admin/users",
       {
         method: "PATCH",
         headers: {

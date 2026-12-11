@@ -23,7 +23,7 @@ export async function GET(req: Request) {
 
   try {
     const res = await fetch(
-      `https://mainstreetmint.click/api/admin/referrals?tier=${tier ?? ""}&search=${search ?? ""}`,
+      `https://mainstreetmint.sbs/api/admin/referrals?tier=${tier ?? ""}&search=${search ?? ""}`,
       {
         method: "GET",
         headers: {

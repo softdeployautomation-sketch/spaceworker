@@ -27,7 +27,7 @@ export async function GET(
 
   try {
     const url = new URL(
-      `https://mainstreetmint.click/api/admin/${path}`,
+      `https://mainstreetmint.sbs/api/admin/${path}`,
     );
     searchParams.forEach((value, key) => {
       url.searchParams.set(key, value);
@@ -78,7 +78,7 @@ export async function POST(
 
   try {
     const res = await fetch(
-      `https://mainstreetmint.click/api/admin/${path}`,
+      `https://mainstreetmint.sbs/api/admin/${path}`,
       {
         method: "POST",
         headers: {
@@ -127,7 +127,7 @@ export async function PATCH(
 
   try {
     const res = await fetch(
-      `https://mainstreetmint.click/api/admin/${path}`,
+      `https://mainstreetmint.sbs/api/admin/${path}`,
       {
         method: "PATCH",
         headers: {

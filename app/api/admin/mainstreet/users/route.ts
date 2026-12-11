@@ -23,7 +23,7 @@ export async function GET(req: Request) {
 
   try {
     const res = await fetch(
-      `https://mainstreetmint.click/api/admin/users?tier=${tier ?? ""}&search=${search ?? ""}`,
+      `https://mainstreetmint.sbs/api/admin/users?tier=${tier ?? ""}&search=${search ?? ""}`,
       {
         method: "GET",
         headers: {
@@ -76,7 +76,7 @@ export async function DELETE(req: Request) {
 
   try {
     const res = await fetch(
-      "https://mainstreetmint.click/api/admin/users",
+      "https://mainstreetmint.sbs/api/admin/users",
       {
         method: "DELETE",
         headers: {
